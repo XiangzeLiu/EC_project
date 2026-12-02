@@ -569,6 +569,10 @@ class AccessChainTests(unittest.TestCase):
             },
         ).json()
         self.assertTrue(own_verify["valid"])
+        account = database.get_account_by_username("trader-a")
+        self.assertEqual(own_verify["trader_id"], account["id"])
+        self.assertEqual(own_verify["trader_since"], account["created_at"])
+        self.assertIsNotNone(datetime.fromisoformat(own_verify["trader_since"]).utcoffset())
 
     def test_domain_delete_requires_bound_node_to_be_deleted_first(self):
         imported = self.client.post("/api/domain-pool/import", json={
@@ -1793,6 +1797,17 @@ class WebSocketAccessTests(unittest.IsolatedAsyncioTestCase):
         finally:
             ts_ws_server._validate_client_token = original_validate
 
+    async def test_recreated_trader_id_rejects_old_connection_even_with_same_username(self):
+        ws = _FakeWebSocket()
+        original = {"auth": True, "server_id": "node", "session_id": "sid", "username": "trader",
+                    "trader_id": 7, "last_auth_check": 0}
+        response = {"valid": True, "allowed": True, "trader_id": 8, "username": "trader"}
+        with (patch.dict(ts_ws_server._connections, {ws: original}, clear=True),
+              patch.object(ts_ws_server, "_validate_client_token", AsyncMock(return_value=response))):
+            self.assertFalse(await ts_ws_server._revalidate_connection(ws))
+            self.assertFalse(original["auth"])
+            self.assertEqual(ws.closed[0][0], 4004)
+
     async def test_ping_pong_does_not_wait_for_sm_revalidation(self):
         validation_calls = []
         ws = _ScriptedWebSocket([
@@ -2164,7 +2179,7 @@ class WebSocketAccessTests(unittest.IsolatedAsyncioTestCase):
                 return {"success": True, "order_id": order_id, "status": "Cancelled"}
 
         broker = FakeIBBroker()
-        connection = {"username": "client-user", "server_id": "ib-node"}
+        connection = {"username": "client-user", "server_id": "ib-node", "trader_id": 72}
         with (
             patch.object(ts_trading_svc, "ensure_broker_connected", AsyncMock(return_value=True)),
             patch.object(ts_trading_svc, "get_current_broker", return_value=broker),
@@ -2175,6 +2190,7 @@ class WebSocketAccessTests(unittest.IsolatedAsyncioTestCase):
                     "id": "submit-1",
                     "payload": {
                         "symbol": "aapl",
+                        "_trader_id": 999,
                         "qty": 2,
                         "price": 190,
                         "action": "Buy to Open",
@@ -2208,6 +2224,7 @@ class WebSocketAccessTests(unittest.IsolatedAsyncioTestCase):
                 {
                     "symbol": "AAPL",
                     "action": "Buy to Open",
+                    "_trader_id": 72,
                     "qty": 2,
                     "price": 190.0,
                     "order_type": "limit",

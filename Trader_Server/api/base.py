@@ -6,6 +6,7 @@
 """
 
 from abc import ABC, abstractmethod
+from datetime import datetime
 from typing import Callable, Any
 import logging
 
@@ -50,6 +51,7 @@ class BaseBrokerAPI(ABC):
             "cancel_order": True,
             "positions": True,
             "order_query": True,
+            "account_activity": False,
             "route_selection": False,
             "hidden_order": False,
         }
@@ -182,9 +184,33 @@ class BaseBrokerAPI(ABC):
         """
         raise NotImplementedError("Order query not supported by this broker adapter")
 
+    async def get_account_activity(self, trade_date: str = "") -> dict:
+        """Return account-scoped daily executions and coverage metadata.
+
+        This is deliberately optional so existing adapters and test brokers do
+        not need to implement the IB-specific activity contract.
+        """
+        raise NotImplementedError("Account activity query not supported by this broker adapter")
+
     async def get_accounts(self) -> list[dict]:
         """Return broker accounts visible to the current connection."""
         raise NotImplementedError("Account discovery not supported by this broker adapter")
+
+    async def get_realized_gross(
+        self, trade_date: str, *, trader_id: int | None = None,
+        trader_since: datetime | None = None, legacy_exclusive: bool = False,
+    ) -> dict | None:
+        """Return fee-free stock P&L by symbol, or None if unavailable.
+
+        scope_complete proves the day's visible executions are enumerated;
+        complete additionally requires every symbol's amount to be known.
+        Missing symbols are zero only with scope_complete, never on read failure.
+        An incomplete read may include status and by_symbol_status, using only
+        pending, conflict or unavailable for amounts that could not be confirmed.
+        A personal query uses SM's authenticated account ID. trader_since is
+        the earliest possible platform execution for that trader.
+        """
+        return None
 
     async def get_account_summary(self, account_id: str = "") -> dict:
         """Return a non-normalized account summary for validation/diagnostics."""

@@ -4,19 +4,43 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import logging
 import math
+import os
 import re
 import threading
-from decimal import Decimal, InvalidOperation, ROUND_DOWN
-from datetime import date, datetime, timezone
-from typing import Any, Callable
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta, timezone
+from decimal import ROUND_DOWN, Decimal, InvalidOperation
+from typing import Any
 from zoneinfo import ZoneInfo
 
 from .base import BaseBrokerAPI, FinanceCollectionSkipped
+from .ib_gross import GrossFill, symbol_gross
+from .order_owner import ib_order_action_code, ib_order_owner, ib_order_ref, legacy_order_owner
+from .ib_flex import FlexReportSource
+from .ib_flex_lots import (
+    flex_no_reported_adjustment, flex_period_trades, flex_personal_history, flex_references_agree, flex_stock_lots,
+    flex_unreported_day_trades,
+)
 
 log = logging.getLogger("trader_server.api.ib")
 NY_TZ = ZoneInfo("America/New_York")
+_LOT_RECONCILE_SECONDS = 1.5
+
+
+class _PositionSnapshot(list[dict]):
+    """List-compatible broker rows with their original observation time."""
+
+    def __init__(self, rows: list[dict], *, observed_at: str, quantities: dict[int, Decimal] | None = None,
+                 completed_at: datetime | None = None) -> None:
+        super().__init__(rows)
+        self.observed_at = observed_at
+        self.quantities = quantities
+        self.completed_at = completed_at
 
 
 class IBRequestError(RuntimeError):
@@ -27,7 +51,9 @@ class IBRequestError(RuntimeError):
 
 
 _IB_AVAILABLE = False
+_IB_SDK_VERSION = ""
 try:
+    import ibapi
     from ibapi.client import EClient
     from ibapi.contract import Contract
     from ibapi.execution import ExecutionFilter
@@ -36,6 +62,7 @@ try:
     from ibapi.wrapper import EWrapper
 
     _IB_AVAILABLE = True
+    _IB_SDK_VERSION = str(getattr(ibapi, "__version__", "") or "")
 except ImportError:
     EClient = object  # type: ignore[assignment,misc]
     EWrapper = object  # type: ignore[assignment,misc]
@@ -44,6 +71,55 @@ except ImportError:
     OrderCancel = None  # type: ignore[assignment,misc]
     ExecutionFilter = Any  # type: ignore[assignment,misc]
     log.warning("ibapi not installed, IBBroker will be unavailable")
+
+
+@dataclass(frozen=True)
+class _ActivitySource:
+    """Scope and minimum history verified for one Gateway deployment."""
+
+    account: str
+    host: str
+    port: int
+    server_version: int
+    sdk_version: str
+    history_zone: ZoneInfo
+    prior_days: int
+    execution_zone: ZoneInfo | None
+    flex_positions_at_et_midnight: bool = False
+
+    @classmethod
+    def from_environment(cls) -> _ActivitySource | None:
+        raw = os.getenv("TS_IB_ACTIVITY_SOURCE", "").strip()
+        if not raw:
+            return None
+        try:
+            data = json.loads(raw)
+            account, host, sdk = (data[key] for key in ("account", "host", "sdk_version"))
+            port, version = data["port"], data["server_version"]
+            prior = data.get("history_prior_days", 0)
+            if not all(isinstance(s, str) and s.strip() for s in (account, host, sdk)):
+                raise ValueError("invalid source identity")
+            if (type(port) is not int or not 1 <= port <= 65535
+                    or type(version) is not int or version <= 0
+                    or type(prior) is not int or not 0 <= prior <= 7):
+                raise ValueError("invalid source version or history window")
+            execution_zone = data.get("execution_timezone")
+            return cls(account, host, port, version, sdk, ZoneInfo(data["history_timezone"]),
+                       prior, ZoneInfo(execution_zone) if execution_zone is not None else None,
+                       data.get("flex_positions_at_et_midnight") is True)
+        except (KeyError, TypeError, ValueError):
+            log.warning("Invalid TS_IB_ACTIVITY_SOURCE; account activity cannot be marked complete")
+            return None
+
+    def history_start(self, finished: datetime) -> datetime:
+        history_day = finished.astimezone(self.history_zone).date() - timedelta(days=self.prior_days)
+        return datetime.combine(history_day, datetime.min.time(), self.history_zone).astimezone(timezone.utc)
+
+    def covers(self, day: date, started: datetime, finished: datetime) -> bool:
+        if day != started.astimezone(NY_TZ).date() or day != finished.astimezone(NY_TZ).date():
+            return False
+        target_start = datetime.combine(day, datetime.min.time(), NY_TZ)
+        return self.history_start(finished) <= target_start.astimezone(timezone.utc)
 
 
 _INFO_CODES = {2104, 2106, 2107, 2108, 2119, 2158}
@@ -300,6 +376,382 @@ def _ib_execution_timestamp(value: Any, fallback_day: date) -> datetime:
         return datetime.combine(fallback_day, datetime.min.time(), NY_TZ).astimezone(timezone.utc)
 
 
+def _parse_activity_execution_time(
+    raw: str, execution_timezone: ZoneInfo | None,
+) -> tuple[datetime | None, str]:
+    match = re.fullmatch(r"(\d{8})\s+(\d{2}:\d{2}:\d{2})(.*)", raw)
+    try:
+        if match:
+            stamp = f"{match[1]}T{match[2]}"
+            suffix = match[3].strip()
+            if suffix and suffix != "Z" and not suffix.startswith(("+", "-")):
+                parsed = datetime.fromisoformat(stamp)
+                execution_timezone = ZoneInfo(suffix)
+            else:
+                parsed = datetime.fromisoformat(stamp + suffix)
+        elif re.match(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}", raw):
+            parsed = datetime.fromisoformat(raw)
+        else:
+            return None, "invalid_execution_time"
+
+        if parsed.tzinfo is not None:
+            return parsed.astimezone(timezone.utc), ""
+        if execution_timezone is None:
+            return None, "execution_timezone_missing"
+
+        instants = [parsed.replace(tzinfo=execution_timezone, fold=fold).astimezone(timezone.utc)
+                    for fold in (0, 1)]
+        valid = [instant for instant in instants
+                 if instant.astimezone(execution_timezone).replace(tzinfo=None) == parsed]
+        if not valid:
+            return None, "invalid_local_execution_time"
+        if len({instant.astimezone(NY_TZ).date() for instant in valid}) > 1:
+            return None, "ambiguous_execution_date"
+        return valid[0], ""
+    except (KeyError, ValueError, OverflowError):
+        return None, "invalid_execution_time"
+
+
+def _normalize_ib_activity_execution(
+    item: dict[str, Any],
+    *,
+    account_id: str,
+    index: int,
+    execution_timezone: ZoneInfo | None = None,
+) -> tuple[dict[str, Any] | None, str]:
+    """Normalize one IB execution without relying on its parent order."""
+    execution = item.get("execution") if isinstance(item, dict) else None
+    contract = item.get("contract") if isinstance(item, dict) else None
+    if execution is None or contract is None:
+        return None, "missing_execution_or_contract"
+
+    account = str(getattr(execution, "acctNumber", "") or "").strip()
+    if account != account_id:
+        return None, "account_mismatch"
+    sec_type = str(getattr(contract, "secType", "") or "").strip().upper()
+    currency = str(getattr(contract, "currency", "") or "").strip().upper()
+    if sec_type and sec_type != "STK":
+        return None, "unsupported_contract"
+    if currency and currency != "USD":
+        return None, "unsupported_contract"
+    if not sec_type or not currency:
+        return None, "missing_contract_scope"
+    symbol = str(getattr(contract, "symbol", "") or "").strip().upper()
+    if not symbol:
+        return None, "missing_symbol"
+
+    exec_id = str(getattr(execution, "execId", "") or "").strip()
+    if not exec_id:
+        return None, "missing_exec_id"
+    canonical_key, revision = _canonical_ib_execution_key(exec_id, index)
+
+    quantity = _finance_number(getattr(execution, "shares", 0))
+    if quantity is None or quantity <= 0:
+        return None, "invalid_quantity"
+    side_raw = str(getattr(execution, "side", "") or "").strip().upper()
+    if side_raw in {"BOT", "BUY", "B"}:
+        side = "buy"
+    elif side_raw in {"SLD", "SELL", "S"}:
+        side = "sell"
+    else:
+        return None, "invalid_side"
+
+    executed_at, reason = _parse_activity_execution_time(
+        str(getattr(execution, "time", "") or "").strip(), execution_timezone,
+    )
+    if executed_at is None:
+        return None, reason
+    trade_date = executed_at.astimezone(NY_TZ).date()
+    return {
+        "canonical_key": canonical_key,
+        "revision": revision,
+        "exec_id": exec_id,
+        "symbol": symbol,
+        "sec_type": sec_type,
+        "currency": currency,
+        "side": side,
+        "quantity": abs(float(quantity)),
+        "executed_at_utc": executed_at.isoformat(),
+        "trade_date_et": trade_date.isoformat(),
+        "valid": True,
+    }, ""
+
+
+def _aggregate_ib_activity(
+    items: list[dict[str, Any]], *, account_id: str, trade_date: date,
+    execution_timezone: ZoneInfo | None = None,
+) -> tuple[list[dict[str, Any]], set[str]]:
+    """Deduplicate one broker snapshot and keep only the newest execution revision."""
+    executions: dict[str, dict[str, Any]] = {}
+    invalid_reasons: set[str] = set()
+    conflicting_keys: set[str] = set()
+    for index, item in enumerate(items):
+        try:
+            record, reason = _normalize_ib_activity_execution(
+                item, account_id=account_id, index=index, execution_timezone=execution_timezone,
+            )
+        except (TypeError, ValueError, OverflowError):
+            record, reason = None, "invalid_execution_fields"
+        if record is None:
+            if reason != "unsupported_contract":
+                invalid_reasons.add(reason)
+            continue
+        key = record["canonical_key"]
+        previous = executions.get(key)
+        if previous is None or record["revision"] > previous["revision"]:
+            executions[key] = record
+            conflicting_keys.discard(key)
+        elif record["revision"] == previous["revision"]:
+            comparable_fields = (
+                "symbol", "side", "quantity", "trade_date_et"
+            )
+            if any(record[field] != previous[field] for field in comparable_fields):
+                conflicting_keys.add(key)
+
+    if conflicting_keys:
+        invalid_reasons.add("conflicting_execution_revision")
+
+    totals: dict[str, dict[str, Any]] = {}
+    for record in executions.values():
+        if record["trade_date_et"] != trade_date.isoformat():
+            continue
+        row = totals.setdefault(
+            record["symbol"],
+            {"symbol": record["symbol"], "buy_quantity": 0.0,
+             "sell_quantity": 0.0, "execution_count": 0},
+        )
+        quantity_key = "buy_quantity" if record["side"] == "buy" else "sell_quantity"
+        row[quantity_key] += record["quantity"]
+        row["execution_count"] += 1
+    observed = [totals[symbol] for symbol in sorted(totals)]
+    return observed, invalid_reasons
+
+
+
+
+def _gross_decimal(value: Any) -> Decimal | None:
+    try:
+        number = Decimal(str(value))
+    except InvalidOperation:
+        return None
+    return number if number.is_finite() and abs(number) <= Decimal("1e16") else None
+
+
+def _ib_gross_fills(
+    items: list[dict], account: str, client_id: int, since: datetime, zone: ZoneInfo | None, midnight: datetime,
+    *, trader_id: int | None = None, trader_since: datetime | None = None, legacy_exclusive: bool = False,
+) -> tuple[list[GrossFill], set[str], set[str], bool] | None:
+    # Select the latest revision before filtering by contract, scope or day.
+    versions: dict[str, tuple[int, list[dict]]] = {}
+    for index, item in enumerate(items):
+        execution = item.get("execution") if isinstance(item, dict) else None
+        if getattr(execution, "acctNumber", "") != account or not getattr(execution, "execId", ""):
+            return None
+        key, revision = _canonical_ib_execution_key(execution.execId, index)
+        previous, records = versions.get(key, (-1, []))
+        if revision > previous:
+            versions[key] = revision, [item]
+        elif revision == previous:
+            records.append(item)
+
+    fills = []
+    invalid: set[str] = set()
+    visible: set[str] = set()
+    scope_complete = True
+    for _, records in versions.values():
+        variants: set[GrossFill | None] = set()
+        for item in records:
+            execution = item["execution"]
+            order_ref = str(getattr(execution, "orderRef", "") or "")
+            owner_id = getattr(execution, "clientId", None)
+            tagged_owner = ib_order_owner(order_ref)
+            platform = order_ref.startswith("EC:")
+            code = ib_order_action_code(order_ref)
+            legacy = code in _REF_TO_ACTION and order_ref == f"EC:{code}"
+            unknown_owner = trader_id is not None and platform and tagged_owner is None
+            owned = platform and owner_id == client_id if trader_id is None else tagged_owner == trader_id
+            record, reason = _normalize_ib_activity_execution(item, account_id=account, index=0, execution_timezone=zone)
+            if record is None:
+                if reason != "unsupported_contract":
+                    symbol = str(getattr(item.get("contract"), "symbol", "") or "").strip().upper()
+                    if not symbol:
+                        return None
+                    invalid.add(symbol)
+                    if owned or unknown_owner or (platform and owner_id is None and trader_id is None):
+                        scope_complete = False
+                variants.add(None)
+                continue
+            stamp = datetime.fromisoformat(record["executed_at_utc"])
+            if trader_id is not None and legacy and tagged_owner is None:
+                tagged_owner = legacy_order_owner("IB", account, getattr(execution, "permId", None), stamp)
+                owned = tagged_owner == trader_id or (tagged_owner is None and legacy_exclusive and owner_id == client_id)
+                unknown_owner = not owned and tagged_owner is None
+            if trader_since and trader_since.utcoffset() is not None and stamp < trader_since:
+                if owned:
+                    invalid.add(record["symbol"])
+                    scope_complete = False
+                owned = unknown_owner = False
+            if stamp < since:
+                variants.add(None)
+                continue
+            if owned and stamp >= midnight:
+                visible.add(record["symbol"])
+            contract_id = getattr(item["contract"], "conId", None)
+            quantity = _gross_decimal(execution.shares)
+            if type(contract_id) is not int or contract_id <= 0 or quantity is None or quantity <= 0:
+                invalid.add(record["symbol"])
+                variants.add(None)
+                continue
+            price = _gross_decimal(getattr(execution, "price", None))
+            action = _action_from_order_ref(order_ref)
+            if unknown_owner and stamp >= midnight and record["side"] == "sell":
+                scope_complete = False
+            if legacy and owner_id is None and (trader_id is None or legacy_exclusive):
+                invalid.add(record["symbol"])
+                if stamp >= midnight:
+                    scope_complete = False
+            variants.add(GrossFill(
+                record["symbol"], contract_id, stamp, record["side"], quantity,
+                price if price is not None and price > 0 and not getattr(execution, "pendingPriceRevision", False) else None,
+                str(execution.execId), owned,
+                action in {"Buy to Close", "Sell to Open"}, tagged_owner, unknown_owner,
+            ))
+        if len(variants) != 1:
+            invalid.update(fill.symbol for fill in variants if fill is not None)
+        elif (fill := variants.pop()) is not None:
+            fills.append(fill)
+    return fills, invalid, visible, scope_complete
+
+
+def _personal_stock_gross(history: list[GrossFill], ending: Decimal, midnight: datetime,
+                          account_flat_at: datetime | None, lifetime_covered: bool) -> Decimal | None:
+    """Replay personal executions from a demonstrable zero personal opening."""
+    own = [f for f in history if f.owned]
+    if account_flat_at is not None and all(f.time > account_flat_at for f in own if f.time >= midnight):
+        own = [f for f in own if f.time > account_flat_at]
+        history = [f for f in history if f.time > account_flat_at]
+        lifetime_covered = True
+    last_sale = max(f.time for f in own if f.side == "sell" or f.short_action)
+    unknown = [f for f in history if f.unknown_owner]
+    if any(f.side != "buy" or f.time <= last_sale for f in unknown) or any(f.short_action for f in own):
+        return None
+    ending -= sum(f.quantity for f in unknown)
+    net = sum((f.quantity if f.side == "buy" else -f.quantity for f in own), Decimal(0))
+    if not lifetime_covered:
+        # The personal books are long-only and separately backed by company shares.
+        # Every other tagged trader retains at least their positive net purchases.
+        # If those minima and this trader's net exhaust the current holding,
+        # this trader could not also have held any older shares.
+        other_net: dict[int, Decimal] = {}
+        for f in history:
+            if f.short_action or (not f.owned and f.trader_id is None and not f.unknown_owner):
+                return None
+            if not f.owned and f.trader_id is not None:
+                delta = f.quantity if f.side == "buy" else -f.quantity
+                other_net[f.trader_id] = other_net.get(f.trader_id, Decimal(0)) + delta
+        if ending != net + sum(max(q, 0) for q in other_net.values()):
+            return None
+    if net < 0 or (not lifetime_covered and net > ending):
+        return None
+    return symbol_gross(own, net, midnight, {})
+
+
+def _reported_stock_gross(report, account: str, day: date, midnight: datetime, cid: int,
+                          history: list[GrossFill], ending: Decimal, history_start: datetime, *,
+                          positions_at_et_midnight: bool = False, observed_flat: bool = False) -> Decimal | None:
+    today = [f for f in history if f.time >= midnight]
+    if ending < 0 or any(not f.owned or f.short_action or f.price is None for f in today):
+        return None
+    expected = {f.exec_id: (f.side, f.quantity, f.price) for f in today}
+    missing = flex_unreported_day_trades(report, account, day, cid, expected)
+    if missing is None:
+        return None
+    if missing:
+        # Buys executed strictly after every close cannot change its cost.
+        # An earlier report may already cover every execution through that close.
+        last_sale = max((f.time for f in today if f.side == "sell"), default=None)
+        later = [f for f in today if f.exec_id in missing]
+        if last_sale is None or any(f.side != "buy" or f.time <= last_sale for f in later):
+            return None
+        today = [f for f in today if f.exec_id not in missing]
+        history = [f for f in history if f.exec_id not in missing]
+        ending -= sum(f.quantity for f in later)
+        if ending < 0:
+            return None
+    net = sum((f.quantity if f.side == "buy" else -f.quantity for f in today), Decimal(0))
+    initial = ending - net
+    if initial < 0:
+        return None
+    verified_buys = {f.exec_id: (f.quantity, f.price) for f in history
+                     if f.side == "buy" and f.owned and not f.short_action and f.price is not None}
+    opening = {} if observed_flat else None
+    replay = today if observed_flat else []
+    # A Friday report can anchor Monday only if continuous execution coverage
+    # starts by Saturday midnight. Do not bridge a weekend with assumed zero trades.
+    earliest = history_start.astimezone(NY_TZ).date() - timedelta(days=1)
+    anchor = day - timedelta(days=1)
+    while opening is None and anchor >= earliest:
+        first = anchor + timedelta(days=1)
+        since = datetime.combine(first, datetime.min.time(), NY_TZ)
+        if positions_at_et_midnight and since >= history_start:
+            replay = [f for f in history if f.time >= since]
+        else:
+            # Adjacent reports describe their own ledger intervals. Match their
+            # executions to TWS timestamps instead of treating a cutoff as midnight.
+            trades = flex_period_trades(report, account, first, day, cid)
+            if trades is None:
+                anchor -= timedelta(days=1)
+                continue
+            replay = [f for f in history if f.exec_id in trades]
+            actual = {f.exec_id: (f.side, f.quantity, f.price) for f in replay}
+            if actual != trades or any(f.exec_id not in actual for f in today):
+                anchor -= timedelta(days=1)
+                continue
+            if any(not f.owned or f.short_action or f.price is None for f in replay):
+                return None
+        qty = ending - sum((f.quantity if f.side == "buy" else -f.quantity for f in replay), Decimal(0))
+        opening = flex_stock_lots(report, account, anchor, cid, expected_quantity=qty,
+                                  verified_buys=verified_buys, account_inventory=True)
+        if opening is not None and not flex_no_reported_adjustment(report, account, first, day, cid):
+            return None
+        anchor -= timedelta(days=1)
+    if opening is None:
+        # Old executions alone cannot rule out a reverse split or stock transfer.
+        return None
+    amount = symbol_gross(replay, ending, midnight, opening)
+    if amount is not None:
+        return amount
+
+    # Opening and ending lot identities give the actual aggregate cost of all
+    # shares sold today, even if the trader changed the broker's lot selection.
+    inventory = dict(opening)
+    for fill in replay:
+        if fill.time >= midnight:
+            continue
+        if fill.side != "buy" or fill.exec_id not in verified_buys or fill.exec_id in inventory:
+            return None
+        inventory[fill.exec_id] = verified_buys[fill.exec_id]
+    if sum((qty for qty, _ in inventory.values()), Decimal(0)) != initial:
+        return None
+    revenue = Decimal(0)
+    for fill in today:
+        if fill.side == "buy":
+            if fill.exec_id in inventory:
+                return None
+            inventory[fill.exec_id] = fill.quantity, fill.price
+        else:
+            revenue += fill.quantity * fill.price
+    remaining = flex_stock_lots(report, account, day, cid, expected_quantity=ending,
+                                verified_buys=verified_buys, account_inventory=True)
+    if remaining is None:
+        return None
+    for key, (qty, price) in remaining.items():
+        if key not in inventory or inventory[key][0] < qty or inventory[key][1] != price:
+            return None
+    return (revenue - sum(qty * price for qty, price in inventory.values())
+            + sum(qty * price for qty, price in remaining.values()))
+
+
 def _ib_summary_value(summary: dict[str, dict], account: str, tag: str) -> float | None:
     account_data = summary.get(account) or {}
     item = account_data.get(tag) or {}
@@ -518,11 +970,12 @@ if _IB_AVAILABLE:
             self.connection_error: IBRequestError | None = None
             self.last_error: dict[str, Any] = {}
 
-            self._request_id = 1000
+            self._last_issued_id = 1000
             self._next_order_id: int | None = None
             self._contract_waiters: dict[int, tuple[list[Any], asyncio.Future]] = {}
             self._summary_waiters: dict[int, tuple[dict[str, dict], asyncio.Future]] = {}
             self._execution_waiters: dict[int, tuple[list[dict], asyncio.Future]] = {}
+            self._gross_execution_waiters: dict[int, tuple[list[dict], asyncio.Future]] = {}
             self._commission_reports: dict[str, Any] = {}
             self._positions_waiter: tuple[list[dict], asyncio.Future] | None = None
             self._portfolio_waiter: tuple[str, dict[str, dict], asyncio.Future] | None = None
@@ -582,14 +1035,15 @@ if _IB_AVAILABLE:
                 future.set_result(value)
 
         def next_request_id(self) -> int:
-            self._request_id += 1
-            return self._request_id
+            # IB's error callback uses the same ID for requests and orders.
+            self._last_issued_id = max(self._last_issued_id + 1, self._next_order_id or 0)
+            return self._last_issued_id
 
         def allocate_order_id(self) -> int:
             if self._next_order_id is None:
                 raise RuntimeError("IB nextValidId has not been received")
-            order_id = self._next_order_id
-            self._next_order_id += 1
+            order_id = self.next_request_id()
+            self._next_order_id = order_id + 1
             return order_id
 
         # IB callbacks run on the API reader thread. State changes are marshalled
@@ -598,8 +1052,7 @@ if _IB_AVAILABLE:
             self._soon(self._on_next_valid_id, int(orderId))
 
         def _on_next_valid_id(self, order_id: int) -> None:
-            if self._next_order_id is None or order_id > self._next_order_id:
-                self._next_order_id = order_id
+            self._next_order_id = max(order_id, self._next_order_id or 0)
             self.ready_event.set()
 
         def managedAccounts(self, accountsList: str) -> None:
@@ -639,6 +1092,8 @@ if _IB_AVAILABLE:
             for _, future in self._summary_waiters.values():
                 self._resolve(future, error=error)
             for _, future in self._execution_waiters.values():
+                self._resolve(future, error=error)
+            for _, future in self._gross_execution_waiters.values():
                 self._resolve(future, error=error)
             if self._positions_waiter:
                 self._resolve(self._positions_waiter[1], error=error)
@@ -742,6 +1197,8 @@ if _IB_AVAILABLE:
                 self._resolve(self._summary_waiters[req_id][1], error=error)
             if req_id in self._execution_waiters:
                 self._resolve(self._execution_waiters[req_id][1], error=error)
+            if req_id in self._gross_execution_waiters:
+                self._resolve(self._gross_execution_waiters[req_id][1], error=error)
             if req_id in self._quote_waiters:
                 self._resolve(self._quote_waiters[req_id], error=error)
             if req_id in self._submit_waiters:
@@ -981,6 +1438,10 @@ if _IB_AVAILABLE:
                         pass
                 self._portfolio_waiter = None
 
+        def get_cached_portfolio(self, account: str) -> dict[str, dict]:
+            """Read optional P&L from the existing account subscription."""
+            return dict(self._portfolio_cache.get(account, {}))
+
         def start_account_updates(self, account: str) -> None:
             if self._account_updates_persistent and self._account_updates_account == account:
                 return
@@ -1218,7 +1679,10 @@ if _IB_AVAILABLE:
             if normalized == "Cancelled":
                 self._resolve(self._cancel_waiters.get(order_id), {"order_id": order_id, "status": normalized})
             if self._order_event_queue is not None and not self._order_events_suppressed():
-                self._order_event_queue.put_nowait({"kind": "status", "order_id": order_id})
+                self._order_event_queue.put_nowait({
+                    "kind": "status", "order_id": order_id, "filled": filled,
+                    "perm_id": perm_id, "client_id": client_id,
+                })
 
         def completedOrder(self, contract: Any, order: Any, orderState: Any) -> None:
             self._soon(self._on_completed_order, contract, order, orderState)
@@ -1257,14 +1721,24 @@ if _IB_AVAILABLE:
             self._soon(self._on_exec_details, int(reqId), contract, execution)
 
         def _on_exec_details(self, req_id: int, contract: Any, execution: Any) -> None:
+            gross = self._gross_execution_waiters.get(req_id)
+            if gross:
+                if not gross[1].done():
+                    gross[0].append({"contract": contract, "execution": execution})
+                return
             waiter = self._execution_waiters.get(req_id)
             if waiter:
+                if waiter[1].done():
+                    return
                 exec_id = str(getattr(execution, "execId", "") or "")
                 waiter[0].append({
                     "contract": contract,
                     "execution": execution,
                     "commission_report": self._commission_reports.get(exec_id),
                 })
+                return
+            # Positive IDs belong to requested snapshots, including replies after timeout.
+            if req_id > 0:
                 return
             if self._position_event_queue is not None:
                 self._position_event_queue.put_nowait({
@@ -1273,6 +1747,8 @@ if _IB_AVAILABLE:
                     "symbol": str(getattr(contract, "symbol", "") or "").upper(),
                     "order_id": str(getattr(execution, "orderId", "") or ""),
                     "updated_at": _ib_time_to_iso(getattr(execution, "time", "")) or _iso_now(),
+                    "_gross_execution": execution if getattr(contract, "secType", "") == "STK"
+                    and getattr(contract, "currency", "") == "USD" else None,
                 })
 
         def execDetailsEnd(self, reqId: int) -> None:
@@ -1298,7 +1774,7 @@ if _IB_AVAILABLE:
                         item["commission_report"] = commission_report
 
         def _on_exec_details_end(self, req_id: int) -> None:
-            waiter = self._execution_waiters.get(req_id)
+            waiter = self._execution_waiters.get(req_id) or self._gross_execution_waiters.get(req_id)
             if waiter:
                 self._resolve(waiter[1], list(waiter[0]))
 
@@ -1327,14 +1803,45 @@ if _IB_AVAILABLE:
                 self._order_event_suppressed_until = self._loop.time() + 0.25
 
         async def request_executions(self, account: str, timeout: float = 8.0) -> list[dict]:
-            req_id = self.next_request_id()
-            future = self._loop.create_future()
-            self._execution_waiters[req_id] = ([], future)
+            return await self._request_stock_executions(account, timeout)
+
+        async def request_activity_executions(self, account: str, timeout: float = 8.0) -> list[dict]:
+            # Keep the verified default history window intact, including revisions
+            # whose corrected timestamps fall outside the requested ET day.
+            return await self._request_stock_executions(account, timeout)
+
+        async def request_gross_executions(
+            self, account: str, *, prior_days: int = 0, timeout: float = 4.0,
+        ) -> list[dict]:
+            """Request stock fills from the verified deployment window for gross P&L."""
+            if not account:
+                raise ValueError("A bound IB account is required for gross executions")
             filter_obj = ExecutionFilter()
             filter_obj.acctCode = account
             filter_obj.secType = "STK"
-            self.reqExecutions(req_id, filter_obj)
+            # API protocol 200 introduced lastNDays. The default filter preserves
+            # the verified window on older hosts and for today's Gateway history.
+            if (0 < prior_days < 7 and hasattr(filter_obj, "lastNDays")
+                    and (self.serverVersion() or 0) >= 200):
+                filter_obj.lastNDays = prior_days + 1
+            req_id = self.next_request_id()
+            future = self._loop.create_future()
+            self._gross_execution_waiters[req_id] = ([], future)
             try:
+                self.reqExecutions(req_id, filter_obj)
+                return await asyncio.wait_for(future, timeout=timeout)
+            finally:
+                self._gross_execution_waiters.pop(req_id, None)
+
+        async def _request_stock_executions(self, account: str, timeout: float) -> list[dict]:
+            filter_obj = ExecutionFilter()
+            filter_obj.acctCode = account
+            filter_obj.secType = "STK"
+            req_id = self.next_request_id()
+            future = self._loop.create_future()
+            self._execution_waiters[req_id] = ([], future)
+            try:
+                self.reqExecutions(req_id, filter_obj)
                 return await asyncio.wait_for(future, timeout=timeout)
             finally:
                 self._execution_waiters.pop(req_id, None)
@@ -1345,14 +1852,14 @@ if _IB_AVAILABLE:
             start_time: str,
             timeout: float = 8.0,
         ) -> list[dict]:
-            req_id = self.next_request_id()
-            future = self._loop.create_future()
-            self._execution_waiters[req_id] = ([], future)
             filter_obj = ExecutionFilter()
             filter_obj.acctCode = account
             filter_obj.time = str(start_time or "")
-            self.reqExecutions(req_id, filter_obj)
+            req_id = self.next_request_id()
+            future = self._loop.create_future()
+            self._execution_waiters[req_id] = ([], future)
             try:
+                self.reqExecutions(req_id, filter_obj)
                 items = await asyncio.wait_for(future, timeout=timeout)
                 await asyncio.sleep(0)
                 for item in items:
@@ -1427,6 +1934,8 @@ class IBBroker(BaseBrokerAPI):
             "cancel_order": True,
             "positions": True,
             "order_query": True,
+            "account_activity": True,
+            "realized_gross": True,
             "route_selection": True,
             "hidden_order": True,
         }
@@ -1450,7 +1959,26 @@ class IBBroker(BaseBrokerAPI):
         self._contract_cache: dict[str, Any] = {}
         self._contract_routes: dict[str, list[str]] = {}
         self._positions_lock = asyncio.Lock()
+        self._position_query_task: asyncio.Task | None = None
+        self._position_query_generation = -1
         self._orders_lock = asyncio.Lock()
+        self._activity_lock = asyncio.Lock()
+        self._gross_lock = asyncio.Lock()
+        self._gross_flex = FlexReportSource.from_environment()
+        self._gross_warm_task: asyncio.Task | None = None
+        self._lot_scope = None
+        self._lot_results: dict = {}
+        self._gross_anchor_scope = None
+        self._gross_anchor_until: datetime | None = None
+        self._gross_anchor_positions: dict[int, Decimal] = {}
+        self._gross_sale_scope = None
+        self._gross_trader_id: int | None = None
+        self._gross_legacy_exclusive = False
+        self._gross_live_sales: dict[str, tuple[int, frozenset[str]]] = {}
+        self._gross_buy_revisions: dict[str, tuple[int, frozenset[str]]] = {}
+        self._gross_priced_fills: dict[str, frozenset[GrossFill]] = {}
+        self._gross_sale_overflow = False
+        self._activity_source = _ActivitySource.from_environment()
         self._order_id_lock = asyncio.Lock()
         self._finance_lock = asyncio.Lock()
         self._trade_activity = 0
@@ -1662,6 +2190,16 @@ class IBBroker(BaseBrokerAPI):
         return False
 
     async def disconnect(self) -> None:
+        self._lot_scope, self._lot_results = None, {}
+        self._gross_anchor_scope = self._gross_anchor_until = self._gross_sale_scope = None
+        self._gross_anchor_positions.clear()
+        self._gross_live_sales.clear()
+        self._gross_buy_revisions.clear()
+        self._gross_priced_fills.clear()
+        self._gross_sale_overflow = False
+        reset_gross = getattr(self._gross_flex, 'reset', None)
+        if callable(reset_gross):
+            reset_gross()
         await self.stop_account_events()
         quote_task = self._quote_task
         self._quote_task = None
@@ -1719,14 +2257,29 @@ class IBBroker(BaseBrokerAPI):
         start_updates = getattr(self._ib_app, "start_account_updates", None)
         if callable(start_updates):
             start_updates(self._account_id)
+        source = self._gross_flex
+        if (source is not None and self._verified_activity_source(self._ib_app) is not None
+                and (self._gross_warm_task is None or self._gross_warm_task.done())):
+            generation, account = self._connection_generation, self._account_id
+            day = datetime.now(NY_TZ).date()
+
+            def active() -> bool:
+                return (generation == self._connection_generation and account == self._account_id
+                        and self._connected and self._runtime_state == "ready" and not self._trade_activity
+                        and day == datetime.now(NY_TZ).date())
+
+            self._gross_warm_task = asyncio.create_task(
+                source.warm_history(account, day, active), name="ib-profit-history",
+            )
 
     async def stop_account_events(self) -> None:
         stop_updates = getattr(self._ib_app, "stop_account_updates", None)
         if callable(stop_updates):
             stop_updates()
-        tasks = [self._order_event_task, self._position_event_task]
+        tasks = [self._order_event_task, self._position_event_task, self._gross_warm_task]
         self._order_event_task = None
         self._position_event_task = None
+        self._gross_warm_task = None
         for task in tasks:
             if task and not task.done():
                 task.cancel()
@@ -1751,9 +2304,10 @@ class IBBroker(BaseBrokerAPI):
             filled = _to_float(item.get("filled"))
             remaining = _to_float(item.get("remaining"))
             status = _normalize_status(item.get("status"), filled, remaining)
+            symbol = str(getattr(contract, "symbol", "") or "").upper()
             self._on_order_event({
                 "order_id": str(order_id),
-                "symbol": str(getattr(contract, "symbol", "") or "").upper(),
+                "symbol": symbol,
                 "status": status,
                 "filled_qty": filled,
                 "remaining_qty": remaining,
@@ -1762,19 +2316,24 @@ class IBBroker(BaseBrokerAPI):
                 "can_cancel": status in _LIVE_STATUSES,
                 "updated_at": str(item.get("updated_at") or _iso_now()),
                 "action": _action_from_order_ref(getattr(order, "orderRef", "")),
+                "gross_refresh_only": True,
+                **({"_profit_owner": owner} if (owner := ib_order_owner(getattr(order, "orderRef", ""))) is not None else {}),
             })
 
     async def _forward_position_events(self) -> None:
         queue = self._position_event_queue
         while queue is not None and self._ib_app is not None:
             events = [await queue.get()]
+            gross_symbols = self._observe_gross_execution(events[0])
             deadline = asyncio.get_running_loop().time() + _POSITION_EVENT_COALESCE_SECONDS
             while True:
                 remaining = deadline - asyncio.get_running_loop().time()
                 if remaining <= 0:
                     break
                 try:
-                    events.append(await asyncio.wait_for(queue.get(), timeout=remaining))
+                    event = await asyncio.wait_for(queue.get(), timeout=remaining)
+                    events.append(event)
+                    gross_symbols.update(self._observe_gross_execution(event))
                 except asyncio.TimeoutError:
                     break
             account_events = [
@@ -1801,7 +2360,48 @@ class IBBroker(BaseBrokerAPI):
                 "symbol": next(iter(symbols)) if len(symbols) == 1 else "",
                 "order_id": next(iter(order_ids)) if len(order_ids) == 1 else "",
                 "updated_at": str(latest.get("updated_at") or _iso_now()),
+                **({"gross_symbols": sorted(gross_symbols)} if gross_symbols else {}),
+                **({"_profit_owner": self._gross_trader_id} if gross_symbols and self._gross_trader_id is not None else {}),
             })
+
+    def _observe_gross_execution(self, event: dict) -> set[str]:
+        if str(event.get("account_id") or "") != self._account_id:
+            return set()
+        execution = event.get("_gross_execution")
+        identity = getattr(execution, "execId", "")
+        if not identity:
+            return set()
+        self._gross_event_scope()
+        key, revision = _canonical_ib_execution_key(identity, 0)
+        prior_sale = self._gross_live_sales.get(key)
+        prior_buy = self._gross_buy_revisions.get(key)
+        prior = prior_sale or prior_buy
+        if prior and revision <= prior[0]:
+            return set()
+        reference = getattr(execution, "orderRef", "")
+        side = str(getattr(execution, "side", "")).upper()
+        owned = getattr(execution, "clientId", None) == self._client_id
+        if self._gross_trader_id is not None:
+            tag = ib_order_owner(reference)
+            owned = tag == self._gross_trader_id or (tag is None and owned and self._gross_legacy_exclusive)
+        code = ib_order_action_code(reference)
+        is_sale = owned and code == "STC" and side in {"SELL", "SLD"}
+        is_buy = owned and code == "BTO" and side in {"BUY", "BOT"}
+        symbol = str(event.get("symbol") or "").strip().upper()
+        if prior_sale or is_sale:
+            source = self._activity_source
+            stamp, _ = _parse_activity_execution_time(
+                str(getattr(execution, "time", "") or "").strip(), source.execution_zone if source else None)
+            if prior_sale or (stamp is not None and stamp.astimezone(NY_TZ).date() == self._gross_sale_scope[2]):
+                return set(self._remember_gross_revision(self._gross_live_sales, key, revision, symbol))
+        # An ordinary new buy cannot realize a profit; a replacement buy can
+        # change the acquisition price even if the order status is unchanged.
+        if prior_buy or (is_buy and revision > 1):
+            affected = self._remember_gross_revision(self._gross_buy_revisions, key, revision, symbol)
+            return {s for s in affected if s in self._gross_priced_fills or any(
+                s in symbols for _, symbols in self._gross_live_sales.values()
+            )}
+        return set()
 
     async def is_connected(self) -> bool:
         app = self._ib_app
@@ -1826,7 +2426,7 @@ class IBBroker(BaseBrokerAPI):
     def effective_capabilities(self) -> dict[str, bool]:
         capabilities = dict(self.capabilities())
         if self._runtime_state in {"connecting", "degraded_waiting", "restoring", "reconnect_required"}:
-            for key in ("quotes", "orders", "cancel_order", "positions", "order_query"):
+            for key in ("quotes", "orders", "cancel_order", "positions", "order_query", "account_activity", "realized_gross"):
                 capabilities[key] = False
             return capabilities
         account_ready = bool(self._account_id and self._account_verified)
@@ -1835,6 +2435,8 @@ class IBBroker(BaseBrokerAPI):
             capabilities["cancel_order"] = False
             capabilities["positions"] = False
             capabilities["order_query"] = False
+            capabilities["account_activity"] = False
+            capabilities["realized_gross"] = False
         return capabilities
 
     def status_detail(self) -> dict[str, Any]:
@@ -2134,10 +2736,51 @@ class IBBroker(BaseBrokerAPI):
             self._finance_lock.release()
 
     async def get_positions(self, filters: dict | None = None) -> list[dict]:
+        # Share only an in-flight read. Completed snapshots are not cached in
+        # TS, and one cancelled Client waiter cannot cancel another's read.
+        task = self._position_query_task
+        if (task is None or task.done()
+                or self._position_query_generation != self._connection_generation):
+            task = asyncio.create_task(self._query_positions(), name="ib-position-query")
+            self._position_query_task = task
+            self._position_query_generation = self._connection_generation
+            task.add_done_callback(self._release_position_query)
+        snapshot = await asyncio.shield(task)
+        result = snapshot
+        if filters and filters.get("symbols"):
+            allowed = {str(symbol).strip().upper() for symbol in filters["symbols"]}
+            result = [item for item in result if item["symbol"] in allowed]
+        return _PositionSnapshot(
+            [dict(item) for item in result], observed_at=snapshot.observed_at,
+            quantities=snapshot.quantities, completed_at=snapshot.completed_at,
+        )
+
+    def _release_position_query(self, task: asyncio.Task) -> None:
+        if self._position_query_task is task:
+            self._position_query_task = None
+        if not task.cancelled():
+            task.exception()  # Retrieve failures even if every Client waiter left.
+
+    async def _query_positions(self) -> list[dict]:
         app = self._require_app(require_account=True)
+        account = self._account_id
+        generation = self._connection_generation
         async with self._positions_lock:
+            observed_at = _iso_now()
             positions = await app.request_positions()
-            portfolio = await app.request_portfolio(self._account_id)
+            completed_at = datetime.now(timezone.utc)
+            read_portfolio = getattr(app, "get_cached_portfolio", None)
+            try:
+                portfolio = read_portfolio(account) if callable(read_portfolio) else {}
+                if not isinstance(portfolio, dict):
+                    portfolio = {}
+            except (RuntimeError, TypeError, ValueError) as exc:
+                log.warning("IB portfolio cache unavailable: %s", exc)
+                portfolio = {}
+
+        if (self._ib_app is not app or self._account_id != account
+                or self._connection_generation != generation or not self._connected):
+            raise RuntimeError('IB connection changed during position query')
 
         portfolio_by_symbol = {
             str(getattr(item.get("contract"), "symbol", "")).upper(): item
@@ -2147,6 +2790,8 @@ class IBBroker(BaseBrokerAPI):
         }
         result = []
         result_symbols = set()
+        quantities: dict[int, Decimal] = {}
+        quantities_valid = True
         for item in positions:
             contract = item["contract"]
             if item["account"] != self._account_id:
@@ -2156,11 +2801,17 @@ class IBBroker(BaseBrokerAPI):
             if str(getattr(contract, "currency", "")).upper() != "USD":
                 continue
             symbol = str(getattr(contract, "symbol", "")).upper()
-            quantity = _to_float(item["position"])
+            quantity = _finance_number(item.get("position"))
+            if not symbol or quantity is None:
+                raise ValueError("IB position identity or quantity is invalid")
+            contract_id = getattr(contract, "conId", None)
+            exact_quantity = _gross_decimal(item.get("position"))
+            if type(contract_id) is int and contract_id > 0 and exact_quantity is not None and contract_id not in quantities:
+                quantities[contract_id] = exact_quantity
+            else:
+                quantities_valid = False
             enriched = portfolio_by_symbol.get(symbol, {})
             realized = _finance_number(enriched.get("realized_pnl"))
-            if not enriched or realized is None:
-                raise RuntimeError(f"IB daily realized P&L unavailable for {symbol}")
             average_cost = _to_float(enriched.get("average_cost"), _to_float(item["average_cost"]))
             result.append(
                 {
@@ -2169,7 +2820,7 @@ class IBBroker(BaseBrokerAPI):
                     "direction": "Long" if quantity >= 0 else "Short",
                     "average_open_price": average_cost,
                     "close_price": _to_float(enriched.get("market_price")),
-                    "unrealized": _to_float(enriched.get("unrealized_pnl")),
+                    "unrealized": _finance_number(enriched.get("unrealized_pnl")),
                     "realized_today": realized,
                 }
             )
@@ -2186,7 +2837,7 @@ class IBBroker(BaseBrokerAPI):
             if str(getattr(contract, "currency", "")).upper() != "USD":
                 continue
             symbol = str(getattr(contract, "symbol", "")).upper()
-            if not symbol or symbol in result_symbols or _to_float(item.get("position")) != 0:
+            if not symbol or symbol in result_symbols or _finance_number(item.get("position")) != 0:
                 continue
             realized = _finance_number(item.get("realized_pnl"))
             if realized is None:
@@ -2198,16 +2849,395 @@ class IBBroker(BaseBrokerAPI):
                     "direction": "Long",
                     "average_open_price": _to_float(item.get("average_cost")),
                     "close_price": _to_float(item.get("market_price")),
-                    "unrealized": _to_float(item.get("unrealized_pnl")),
+                    "unrealized": _finance_number(item.get("unrealized_pnl")),
                     "realized_today": realized,
                 }
             )
             result_symbols.add(symbol)
 
-        if filters and filters.get("symbols"):
-            allowed = {str(symbol).strip().upper() for symbol in filters["symbols"]}
-            result = [item for item in result if item["symbol"] in allowed]
-        return result
+        if (self._ib_app is not app or self._account_id != account
+                or self._connection_generation != generation or not self._connected):
+            raise RuntimeError('IB connection changed during position query')
+
+        day = completed_at.astimezone(NY_TZ).date()
+        anchor_scope = (account, generation, day)
+        if (quantities_valid and self._gross_anchor_scope != anchor_scope and len(quantities) <= 50000
+                and datetime.fromisoformat(observed_at).astimezone(NY_TZ).date() == day):
+            self._gross_anchor_scope = anchor_scope
+            self._gross_anchor_until = completed_at
+            self._gross_anchor_positions = dict(quantities)
+        return _PositionSnapshot(result, observed_at=observed_at, completed_at=completed_at,
+                                 quantities=quantities if quantities_valid else None)
+
+    def _verified_activity_source(self, app: Any) -> _ActivitySource | None:
+        source = self._activity_source
+        if source is None or (
+            source.account, source.host, source.port, source.sdk_version
+        ) != (self._account_id, self._host, self._port, _IB_SDK_VERSION):
+            return None
+        server_version = getattr(app, "serverVersion", None)
+        if not callable(server_version) or server_version() != source.server_version:
+            return None
+        return source
+
+    def _gross_event_scope(self) -> None:
+        scope = (self._account_id, self._connection_generation, datetime.now(NY_TZ).date())
+        if self._gross_sale_scope != scope:
+            self._gross_live_sales.clear()
+            self._gross_buy_revisions.clear()
+            self._gross_priced_fills.clear()
+            self._gross_sale_overflow = False
+            self._gross_sale_scope = scope
+
+    def _remember_gross_revision(
+        self, records: dict[str, tuple[int, frozenset[str]]], key: str, revision: int, symbol: str,
+    ) -> frozenset[str]:
+        previous, symbols = records.get(key, (-1, frozenset()))
+        if revision <= previous:
+            return symbols
+        affected = symbols | {symbol} if symbol else symbols
+        if (key not in records and len(records) >= 50000) or len(affected) > 16:
+            self._gross_sale_overflow = True
+            return affected
+        records[key] = revision, affected
+        return affected
+
+    def _unconfirmed_gross_executions(
+        self, fills: list[GrossFill], sold_symbols: set[str],
+    ) -> tuple[set[str], set[str]]:
+        # See corrected executions outside today when the verified source can
+        # supply them, including a sale explicitly moved to an earlier day.
+        latest = dict(_canonical_ib_execution_key(f.exec_id, 0) for f in fills)
+        pending = set()
+        confirmed = set()
+        for key, (revision, symbols) in self._gross_live_sales.items():
+            if latest.get(key, -1) >= revision:
+                confirmed.update(symbols)
+            else:
+                pending.update(symbols)
+        for key, (revision, symbols) in self._gross_buy_revisions.items():
+            if revision > 1 and latest.get(key, -1) < revision:
+                pending.update(symbols & sold_symbols)
+        return pending, confirmed - pending
+
+    async def get_realized_gross(self, trade_date: str, *, trader_id: int | None = None,
+                                 trader_since: datetime | None = None, legacy_exclusive: bool = False) -> dict | None:
+        if self._trade_activity or self._gross_lock.locked():
+            return {"by_symbol": {}, "complete": False, "scope_complete": False, "status": "pending"}
+        app = self._require_app(require_account=True)
+        source = self._verified_activity_source(app)
+        if source is None:
+            return None
+        day = date.fromisoformat(trade_date)
+        midnight = datetime.combine(day, datetime.min.time(), NY_TZ).astimezone(timezone.utc)
+        account, generation = self._account_id, self._connection_generation
+
+        def current() -> bool:
+            return (self._ib_app is app and self._account_id == account and self._connected
+                    and self._connection_generation == generation and self._runtime_state == "ready"
+                    and not self._trade_activity and datetime.now(NY_TZ).date() == day)
+
+        async with self._gross_lock:
+            if (self._gross_trader_id, self._gross_legacy_exclusive) != (trader_id, legacy_exclusive):
+                self._gross_trader_id = trader_id
+                self._gross_legacy_exclusive = legacy_exclusive
+                self._gross_sale_scope = None
+            async def read_report():
+                try:
+                    return await self._gross_flex.get_report(account, day)
+                except (ValueError, TimeoutError, OSError):
+                    return None
+
+            report = None
+            self._gross_event_scope()
+            # Start the known fallback alongside positions to preserve the service
+            # deadline on repeat reads. A first read without sales needs neither report.
+            report_started = trader_id is None and self._gross_flex is not None and bool(self._gross_live_sales)
+            if report_started:
+                tasks = [asyncio.create_task(self.get_positions()), asyncio.create_task(read_report())]
+                try:
+                    positions, report = await asyncio.gather(*tasks)
+                finally:
+                    for task in tasks:
+                        if not task.done():
+                            task.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
+            else:
+                positions = await self.get_positions()
+            if not current() or positions.quantities is None or positions.completed_at is None:
+                return None
+            observed = datetime.fromisoformat(positions.observed_at)
+            if observed.astimezone(NY_TZ).date() != day:
+                return None
+            started = datetime.now(timezone.utc)
+            items = await app.request_gross_executions(account, prior_days=source.prior_days, timeout=4.0)
+            finished = datetime.now(timezone.utc)
+            if not current() or not isinstance(items, list) or not source.covers(day, started, finished):
+                return None
+            history_start = source.history_start(finished)
+            facts = _ib_gross_fills(items, account, self._client_id, history_start,
+                                    source.execution_zone, midnight, trader_id=trader_id,
+                                    trader_since=trader_since, legacy_exclusive=legacy_exclusive)
+            if facts is None:
+                return None
+            fills, invalid, visible, scope_complete = facts
+            anchor_scope = (account, generation, day)
+            by_contract: dict[int, list[GrossFill]] = {}
+            sales: dict[str, set[GrossFill]] = {}
+            self._gross_event_scope()
+            for fill in fills:
+                by_contract.setdefault(fill.contract_id, []).append(fill)
+                if fill.owned and fill.time >= midnight and (fill.side == "sell" or fill.short_action):
+                    sales.setdefault(fill.symbol, set()).add(fill)
+            if trader_id is None and sales and self._gross_flex is not None and not report_started:
+                report = await read_report()
+                if not current():
+                    return None
+            cost_facts: dict[str, set[GrossFill]] = {symbol: set(closing) for symbol, closing in sales.items()}
+            last_sale = {symbol: max(f.time for f in closing) for symbol, closing in sales.items()}
+            for fill in fills:
+                if (fill.owned and fill.side == "buy" and fill.symbol in last_sale
+                        and fill.time <= last_sale[fill.symbol]):
+                    cost_facts[fill.symbol].add(fill)
+            by_symbol: dict[str, Decimal | None] = dict.fromkeys(invalid & visible)
+            reasons = dict.fromkeys(by_symbol, "conflict")
+            unresolved = []
+            amounts = {}
+            for cid, history in by_contract.items():
+                if not any(f.owned and f.time >= midnight for f in history):
+                    continue
+                symbol = history[0].symbol
+                ending = positions.quantities.get(cid, Decimal(0))
+                symbols = {f.symbol for f in history}
+                if symbols & invalid or len(symbols) != 1 or any(
+                        f.time >= observed.replace(microsecond=0) for f in history):
+                    # A fill may have arrived after the position snapshot started.
+                    by_symbol.update(dict.fromkeys(symbols & visible))
+                    reason = "conflict" if symbols & invalid or len(symbols) != 1 else "pending"
+                    for name in symbols & visible:
+                        reasons.setdefault(name, reason)
+                    continue
+                today = [f for f in history if f.time >= midnight]
+                if trader_id is not None and any(f.unknown_owner and f.side == "sell" for f in today):
+                    by_symbol[symbol] = None
+                    reasons[symbol] = "conflict"
+                    continue
+                if not any(f.owned and (f.side == "sell" or f.short_action) for f in today):
+                    amounts[cid] = Decimal(0)
+                    continue
+                movement = getattr(self._gross_flex, 'has_reported_adjustment', None)
+                if ((callable(movement) and movement(account, day, cid))
+                        or (report is not None and not flex_no_reported_adjustment(report, account, day, day, cid))):
+                    by_symbol[symbol] = None
+                    reasons[symbol] = "conflict"
+                    continue
+                amounts[cid] = None
+                if trader_id is not None:
+                    flat = (self._gross_anchor_until if self._gross_anchor_scope == anchor_scope
+                            and not self._gross_anchor_positions.get(cid) else None)
+                    lifetime = (trader_since is not None and trader_since.utcoffset() is not None
+                                and history_start <= trader_since <= finished)
+                    amounts[cid] = _personal_stock_gross(history, ending, midnight, flat, lifetime)
+                    if amounts[cid] is not None:
+                        continue
+                if self._gross_flex is not None:
+                    observed_flat = (self._gross_anchor_scope == anchor_scope and self._gross_anchor_until is not None
+                                     and not self._gross_anchor_positions.get(cid)
+                                     and all(f.time > self._gross_anchor_until for f in today))
+                    unresolved.append((cid, history, ending, observed_flat))
+            if trader_id is not None and unresolved and self._gross_flex is not None:
+                report = await read_report()
+            checked = {}
+            if unresolved and report is not None and current():
+                historical_owner = legacy_order_owner("IB", account, None, finished) if trader_id is not None else None
+                start = source.history_start(finished)
+                version = getattr(self._gross_flex, "report_version", lambda _: None)
+                scope = (account, day, generation, trader_id, start, source.flex_positions_at_et_midnight, version(report))
+                # The bounded worklist only reuses answers from precisely the same
+                # executions, position and report. A correction invalidates its result.
+                reusable = scope[-1] is not None and len(unresolved) <= 4096 and sum(
+                    len(history) for _, history, _, _ in unresolved) <= 50000
+                previous = self._lot_results if reusable and self._lot_scope == scope else {}
+                def reconcile():
+                    results = {}
+                    deadline = time.monotonic() + _LOT_RECONCILE_SECONDS
+                    attempted = False
+                    for cid, history, ending, observed_flat in unresolved:
+                        key = (ending, observed_flat, frozenset(history)) if reusable else None
+                        cached = previous.get(cid)
+                        if cached is not None and cached[0] == key:
+                            results[cid] = cached
+                        elif not attempted or time.monotonic() < deadline:
+                            attempted = True
+                            own_lots = (trader_id is not None and all(f.owned for f in history)
+                                        and flex_references_agree(report, account, cid, trader_id,
+                                                                  exclusive=historical_owner == trader_id or legacy_exclusive))
+                            value = None
+                            if trader_id is not None:
+                                extra = flex_personal_history(report, account, cid, history[0].symbol,
+                                                              trader_id, start, history)
+                                if extra is not None:
+                                    first, combined = extra
+                                    keys = [_canonical_ib_execution_key(f.exec_id, 0)[0] for f in combined]
+                                    if len(keys) == len(set(keys)):
+                                        lifetime = (trader_since is not None and trader_since.utcoffset() is not None
+                                                    and first <= trader_since <= finished)
+                                        value = _personal_stock_gross(combined, ending, midnight, None, lifetime)
+                            if value is None and (trader_id is None or own_lots):
+                                value = _reported_stock_gross(
+                                    report, account, day, midnight, cid, history, ending, start,
+                                    positions_at_et_midnight=source.flex_positions_at_et_midnight,
+                                    observed_flat=observed_flat,
+                                )
+                            results[cid] = (key, value)
+                    return results
+                checked = await asyncio.to_thread(reconcile)
+                if not current() or (callable(getattr(self._gross_flex, "report_version", None))
+                                     and (scope[-1] is None or version(report) != scope[-1])):
+                    return None
+                self._lot_scope, self._lot_results = scope, checked if reusable else {}
+                amounts.update((cid, entry[1]) for cid, entry in checked.items())
+            else:
+                self._lot_scope, self._lot_results = None, {}
+            if not current():
+                return None
+            missing_status = getattr(self._gross_flex, "missing_status", None)
+            missing = missing_status(account, day) if callable(missing_status) else "unavailable"
+            for cid, amount in amounts.items():
+                symbol = by_contract[cid][0].symbol
+                previous = by_symbol.get(symbol, Decimal(0))
+                by_symbol[symbol] = previous + amount if previous is not None and amount is not None else None
+                if amount is None:
+                    deferred = report is not None and cid not in checked and self._gross_flex is not None
+                    reasons.setdefault(symbol, "pending" if deferred else missing)
+            for symbol, closing in sales.items():
+                for fill in closing:
+                    if fill.side == "sell":
+                        key, revision = _canonical_ib_execution_key(fill.exec_id, 0)
+                        self._remember_gross_revision(self._gross_live_sales, key, revision, symbol)
+            for fill in fills:
+                if fill.owned and fill.side == "buy" and fill.symbol in sales:
+                    key, revision = _canonical_ib_execution_key(fill.exec_id, 0)
+                    self._remember_gross_revision(self._gross_buy_revisions, key, revision, fill.symbol)
+            if self._gross_sale_scope != anchor_scope or self._gross_sale_overflow:
+                return {"by_symbol": {}, "scope_complete": False, "complete": False, "status": "conflict"}
+            pending, confirmed = self._unconfirmed_gross_executions(fills, set(sales) | self._gross_priced_fills.keys())
+            for symbol in pending:
+                by_symbol[symbol] = None
+                reasons[symbol] = "conflict"
+            if scope_complete:
+                for symbol in confirmed - invalid:
+                    by_symbol.setdefault(symbol, Decimal(0))
+            for symbol, amount in by_symbol.items():
+                present = cost_facts.get(symbol)
+                if amount is None:
+                    # A missed push must not let changed executions keep the
+                    # prior profit during the Client's transient-error grace.
+                    if present and present != self._gross_priced_fills.get(symbol):
+                        reasons[symbol] = "conflict"
+                elif present:
+                    self._gross_priced_fills[symbol] = frozenset(present)
+                else:
+                    self._gross_priced_fills.pop(symbol, None)
+            result = {"by_symbol": by_symbol, "scope_complete": scope_complete,
+                      "complete": scope_complete and all(amount is not None for amount in by_symbol.values())}
+            if reasons:
+                result["by_symbol_status"] = reasons
+            return result
+
+    async def get_account_activity(self, trade_date: str = "") -> dict:
+        """Return the current Gateway snapshot without persisting execution data."""
+        requested_date = date.fromisoformat(trade_date) if trade_date else datetime.now(NY_TZ).date()
+        day = requested_date.isoformat()
+        account = self._account_id
+        generation = self._connection_generation
+        app = self._ib_app
+        if not account:
+            raise RuntimeError("Account activity requires a bound account")
+
+        def unchanged() -> bool:
+            return (self._ib_app is app and self._account_id == account
+                and self._connection_generation == generation
+                and self._runtime_state == "ready" and self._connected)
+
+        def response(
+            quality: str,
+            *,
+            note: str,
+            observed_activity: list[dict] | None = None,
+            retryable: bool = False,
+            observed_at: str = "",
+            scope_verified: bool = False,
+            range_verified: bool = False,
+        ) -> dict:
+            observed_at = observed_at or _iso_now()
+            activity = observed_activity or []
+            trusted = quality == "complete"
+            coverage = {
+                "state": quality,
+                "source": "IB.reqExecutions",
+                "account_scope_verified": scope_verified,
+                "time_range_verified": range_verified,
+                "note": note,
+            }
+            return {
+                "trade_date": day,
+                "account_scope": hashlib.sha256(account.encode("utf-8")).hexdigest()[:16],
+                "activity": activity if trusted else [],
+                "observed_activity": activity,
+                "quality": quality,
+                "observed_at": observed_at,
+                "last_complete_at": observed_at if trusted else "",
+                "has_trusted_data": trusted,
+                "retryable": retryable,
+                "coverage": coverage,
+                "reconciliation": {"state": "unavailable", "reason": "evidence_not_collected"},
+                "note": note,
+            }
+
+        try:
+            self._require_app(require_account=True)
+        except RuntimeError:
+            return response("unavailable", note="交易连接不可用，等待重新查询券商")
+
+        async with self._activity_lock:
+            if not unchanged():
+                return response("unavailable", note="查询期间账户或连接已变化")
+            source = self._verified_activity_source(app)
+            started = datetime.now(timezone.utc)
+            try:
+                items = await app.request_activity_executions(account)
+            except Exception as exc:
+                log.warning("IB execution query unavailable: %s", exc)
+                return response(
+                    "unavailable", note="成交查询失败，等待重新查询券商",
+                    retryable=(isinstance(exc, (TimeoutError, ConnectionError, OSError))
+                               or isinstance(exc, IBRequestError) and exc.code in {
+                                   "IB_CONNECTION_CLOSED", "502", "504", "1100", "1300",
+                               }),
+                )
+            finished = datetime.now(timezone.utc)
+            if not unchanged():
+                return response("unavailable", note="查询期间账户或连接已变化")
+            if not isinstance(items, list):
+                return response("partial", note="券商成交查询返回格式无法核验")
+            observed, invalid_reasons = _aggregate_ib_activity(
+                items, account_id=account, trade_date=requested_date,
+                execution_timezone=source.execution_zone if source else None,
+            )
+            range_verified = source is not None and source.covers(requested_date, started, finished)
+            notes = []
+            if source is None:
+                notes.append("当前IB连接无匹配的全账户成交验收配置")
+            elif not range_verified:
+                notes.append("券商成交回查窗口未覆盖所请求的美东自然日")
+            if invalid_reasons:
+                notes.append("部分成交字段无法核验：" + ", ".join(sorted(invalid_reasons)[:5]))
+            return response(
+                "partial" if notes else "complete", note="；".join(notes),
+                observed_activity=observed, observed_at=started.isoformat(),
+                scope_verified=source is not None, range_verified=range_verified,
+            )
 
     async def place_order(self, order_params: dict) -> dict:
         self._trade_activity += 1
@@ -2256,7 +3286,7 @@ class IBBroker(BaseBrokerAPI):
         order.tif = ib_tif
         order.outsideRth = outside_rth
         order.account = self._account_id
-        order.orderRef = f"EC:{_ACTION_TO_REF[action_label]}"
+        order.orderRef = ib_order_ref(_ACTION_TO_REF[action_label], order_params.get("_trader_id"))
         order.hidden = hidden
         order.transmit = True
         result = await app.place_order_and_wait(order_id, contract, order)
@@ -2319,23 +3349,38 @@ class IBBroker(BaseBrokerAPI):
                     in {"Filled", "Cancelled", "Rejected", "Expired"}
                 ]
 
-        execution_map: dict[tuple[str, int], list[dict]] = {}
-        for item in executions:
+        execution_map: dict[tuple, list[dict]] = {}
+        execution_versions: dict[str, tuple[int, dict]] = {}
+        for index, item in enumerate(executions):
+            execution = item["execution"]
+            if str(getattr(execution, "acctNumber", "") or "") != self._account_id:
+                continue
+            key, revision = _canonical_ib_execution_key(getattr(execution, "execId", ""), index)
+            previous = execution_versions.get(key)
+            if previous is None or revision > previous[0]:
+                execution_versions[key] = (revision, item)
+        for _revision, item in execution_versions.values():
             execution = item["execution"]
             account = str(getattr(execution, "acctNumber", "") or "")
             if account != self._account_id:
                 continue
             order_key = int(getattr(execution, "orderId", 0) or 0)
             perm_key = int(getattr(execution, "permId", 0) or 0)
+            client_key = getattr(execution, "clientId", None)
+            try:
+                client_key = int(client_key) if client_key is not None else None
+            except (TypeError, ValueError):
+                client_key = None
             fill = {
                 "fill_price": str(_to_float(getattr(execution, "price", 0))),
                 "quantity": _format_quantity(getattr(execution, "shares", 0)),
                 "filled_at": _ib_time_to_iso(getattr(execution, "time", "")),
             }
-            if order_key:
-                execution_map.setdefault(("order", order_key), []).append(fill)
+            entry = {"fill": fill, "contract": item.get("contract"), "perm_id": perm_key}
+            if order_key and client_key is not None:
+                execution_map.setdefault(("order", account, client_key, order_key), []).append(entry)
             if perm_key:
-                execution_map.setdefault(("perm", perm_key), []).append(fill)
+                execution_map.setdefault(("perm", account, perm_key), []).append(entry)
 
         merged: dict[tuple[str, int], dict] = {}
         aliases: dict[tuple[str, int], tuple[str, int]] = {}
@@ -2373,7 +3418,7 @@ class IBBroker(BaseBrokerAPI):
         result.sort(key=lambda item: item.get("updated_at", ""), reverse=True)
         return result
 
-    def _serialize_order(self, item: dict, execution_map: dict[tuple[str, int], list[dict]]) -> dict:
+    def _serialize_order(self, item: dict, execution_map: dict[tuple, list[dict]]) -> dict:
         order = item.get("order")
         contract = item.get("contract")
         if not order or not contract:
@@ -2383,9 +3428,34 @@ class IBBroker(BaseBrokerAPI):
             return {}
         order_id = int(item.get("order_id") or getattr(order, "orderId", 0) or 0)
         perm_id = int(item.get("perm_id") or getattr(order, "permId", 0) or 0)
-        fills = execution_map.get(("order", order_id), [])
-        if not fills and perm_id:
-            fills = execution_map.get(("perm", perm_id), [])
+        account = str(getattr(order, "account", "") or self._account_id)
+        raw_client_id = getattr(order, "clientId", item.get("client_id"))
+        try:
+            client_id = int(raw_client_id) if raw_client_id is not None else None
+        except (TypeError, ValueError):
+            client_id = None
+        candidates = execution_map.get(("perm", account, perm_id), []) if perm_id else []
+        if not candidates:
+            candidates = [
+                entry for entry in execution_map.get(("order", account, client_id, order_id), [])
+                if not perm_id or not entry["perm_id"]
+            ]
+        fills = []
+        for entry in candidates:
+            fill_contract = entry.get("contract")
+            if fill_contract is None:
+                continue
+            if any(
+                str(getattr(fill_contract, field, "") or "").upper()
+                != str(getattr(contract, field, "") or "").upper()
+                for field in ("symbol", "secType", "currency")
+            ):
+                continue
+            order_con_id = int(getattr(contract, "conId", 0) or 0)
+            fill_con_id = int(getattr(fill_contract, "conId", 0) or 0)
+            if order_con_id and fill_con_id and order_con_id != fill_con_id:
+                continue
+            fills.append(dict(entry["fill"]))
         filled = item.get("filled", 0)
         remaining = item.get("remaining", 0)
         if fills and not _to_float(filled):

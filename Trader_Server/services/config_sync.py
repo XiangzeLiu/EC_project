@@ -316,14 +316,14 @@ async def _bind_broker_events(broker: BaseBrokerAPI) -> None:
         log.warning("Account event stream unavailable for %s: %s", broker.broker_type, exc)
 
 
-def _schedule_broker_push(message: dict) -> None:
+def _schedule_broker_push(message: dict, *, profit_owner: int | None = None) -> None:
     loop = _runtime_loop
     if not loop or not loop.is_running():
         log.warning("Broker event loop unavailable, dropping %s", message.get("type", "event"))
         return
 
     def submit() -> None:
-        asyncio.create_task(ws_server.broadcast_message(message))
+        asyncio.create_task(ws_server.broadcast_message(message, profit_owner=profit_owner))
 
     loop.call_soon_threadsafe(submit)
 
@@ -338,6 +338,8 @@ def _on_order_event_from_broker(event: dict) -> None:
         )
         if key in raw_payload
     }
+    if raw_payload.get("gross_refresh_only") is True:
+        payload["gross_refresh_only"] = True
     payload["status_message"] = safe_order_status_message(raw_payload)
     payload.setdefault("event_id", f"ordevt_{uuid.uuid4().hex}")
     payload.setdefault("updated_at", "")
@@ -346,14 +348,14 @@ def _on_order_event_from_broker(event: dict) -> None:
         "id": payload["event_id"],
         "timestamp": int(time.time() * 1000),
         "payload": payload,
-    })
+    }, profit_owner=raw_payload.get("_profit_owner"))
 
 
 def _on_position_event_from_broker(event: dict) -> None:
     raw_payload = dict(event or {})
     payload = {
         key: raw_payload.get(key)
-        for key in ("reason", "symbol", "order_id", "updated_at")
+        for key in ("reason", "symbol", "order_id", "updated_at", "gross_symbols")
         if key in raw_payload
     }
     payload.setdefault("event_id", f"posevt_{uuid.uuid4().hex}")
@@ -363,7 +365,7 @@ def _on_position_event_from_broker(event: dict) -> None:
         "id": payload["event_id"],
         "timestamp": int(time.time() * 1000),
         "payload": payload,
-    })
+    }, profit_owner=raw_payload.get("_profit_owner"))
 
 
 def _runtime_health(broker: BaseBrokerAPI | None) -> dict[str, object]:

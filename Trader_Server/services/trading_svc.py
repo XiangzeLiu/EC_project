@@ -2,13 +2,21 @@ from __future__ import annotations
 
 """Trading service entry points used by the WebSocket server."""
 
+import asyncio
 import logging
 import time
 import uuid
-from typing import Any
+from datetime import UTC, datetime
+from decimal import ROUND_DOWN, Decimal, InvalidOperation
+from typing import Any, Callable
+from zoneinfo import ZoneInfo
 
-from .config_sync import ensure_broker_connected, get_broker_status, get_current_broker
-from .client_security import safe_client_error_code, safe_client_message, safe_order_record
+from .client_security import (
+    safe_client_error_code,
+    safe_client_message,
+    safe_order_record,
+)
+from .config_sync import ensure_broker_connected, get_broker_snapshot, get_broker_status, get_current_broker
 
 log = logging.getLogger("trader_server.trading_svc")
 
@@ -83,9 +91,11 @@ def _validate_order_params(params: dict[str, Any], trace_id: str = "") -> tuple[
         return None, _error("ORDER_INVALID_QTY", "Order quantity must be an integer", trace_id=trace_id)
 
     try:
-        price = float(params.get("price") or 0.0)
-    except (TypeError, ValueError):
+        price = Decimal(str(params.get("price") or 0))
+    except (InvalidOperation, TypeError, ValueError):
         return None, _error("ORDER_INVALID_PRICE", "Order price must be a number", trace_id=trace_id)
+    if not price.is_finite():
+        return None, _error("ORDER_INVALID_PRICE", "Order price must be finite", trace_id=trace_id)
 
     if not symbol or not symbol.replace(".", "").replace("-", "").isalnum():
         return None, _error("ORDER_INVALID_SYMBOL", "Order symbol is required", trace_id=trace_id)
@@ -97,8 +107,15 @@ def _validate_order_params(params: dict[str, Any], trace_id: str = "") -> tuple[
         return None, _error("ORDER_INVALID_TYPE", "Order type is invalid", trace_id=trace_id)
     if tif not in _VALID_TIFS:
         return None, _error("ORDER_INVALID_TIF", "Time in force is invalid", trace_id=trace_id)
-    if order_type == "limit" and price <= 0:
-        return None, _error("ORDER_INVALID_PRICE", "Limit order price must be greater than 0", trace_id=trace_id)
+    if order_type == "limit":
+        # Select precision before any float conversion at the dollar boundary.
+        quantum = Decimal("0.0001") if price < 1 else Decimal("0.01")
+        try:
+            price = price.quantize(quantum, rounding=ROUND_DOWN)
+        except InvalidOperation:
+            return None, _error("ORDER_INVALID_PRICE", "Limit order price is invalid", trace_id=trace_id)
+        if price <= 0:
+            return None, _error("ORDER_INVALID_PRICE", "Limit order price must be greater than 0", trace_id=trace_id)
     if order_type == "market":
         price = 0.0
 
@@ -106,7 +123,7 @@ def _validate_order_params(params: dict[str, Any], trace_id: str = "") -> tuple[
         "symbol": symbol,
         "action": action,
         "qty": qty,
-        "price": price,
+        "price": float(price),
         "order_type": order_type,
         "tif": tif,
     }
@@ -160,7 +177,10 @@ async def _get_ready_broker(username: str, server_id: str, trace_id: str) -> tup
     return broker, None
 
 
-async def place_order(params: dict[str, Any], session_id: str, username: str = "", server_id: str = "", trace_id: str = "") -> dict[str, Any]:
+async def place_order(
+    params: dict[str, Any], session_id: str, username: str = "", server_id: str = "",
+    trace_id: str = "", *, trader_id: int | None = None,
+) -> dict[str, Any]:
     trace_id = _mk_trace_id(trace_id)
     broker, err = await _get_ready_broker(username, server_id, trace_id)
     if err:
@@ -173,6 +193,8 @@ async def place_order(params: dict[str, Any], session_id: str, username: str = "
     order, validation_err = _validate_order_params(params, trace_id=trace_id)
     if validation_err:
         return validation_err
+    if type(trader_id) is int and trader_id > 0:
+        order["_trader_id"] = trader_id
 
     duplicate_err = _check_duplicate_order(order, session_id=session_id, username=username, trace_id=trace_id)
     if duplicate_err:
@@ -304,14 +326,28 @@ async def get_positions(filters: dict[str, Any] | None = None, session_id: str =
     log.info("[%s][%s] POSITION_QUERY", session_id, trace_id)
 
     try:
+        observed_at = datetime.now(UTC).isoformat(timespec="microseconds")
         positions = await broker.get_positions(filters=filters)
+        observed_at = str(getattr(positions, "observed_at", "") or observed_at)
+        positions = [{key: value for key, value in row.items() if key != "realized_today"} for row in positions]
         log.info("[%s][%s] POSITION_QUERY OK: %s items", session_id, trace_id, len(positions))
-        return _ok({"positions": positions, "count": len(positions)}, code="POSITION_OK", trace_id=trace_id)
+        return _ok(
+            {
+                "positions": positions,
+                "count": len(positions),
+                "observed_at": observed_at,
+            },
+            code="POSITION_OK",
+            trace_id=trace_id,
+        )
     except NotImplementedError as exc:
         return _error("POSITION_NOT_SUPPORTED", str(exc), trace_id=trace_id)
     except Exception as exc:
         log.error("[%s][%s] POSITION_QUERY ERROR: %s", session_id, trace_id, exc)
-        return _error("POSITION_QUERY_FAILED", str(exc)[:200], trace_id=trace_id)
+        return _error(
+            "POSITION_QUERY_FAILED", str(exc)[:200], trace_id=trace_id,
+            retryable=isinstance(exc, (TimeoutError, ConnectionError, OSError)),
+        )
 
 
 async def get_orders(mode: str = "live", session_id: str = "", username: str = "", server_id: str = "", trace_id: str = "") -> dict[str, Any]:
@@ -338,3 +374,133 @@ async def get_orders(mode: str = "live", session_id: str = "", username: str = "
     except Exception as exc:
         log.error("[%s][%s] ORDER_QUERY ERROR: %s", session_id, trace_id, exc)
         return _error("ORDER_QUERY_FAILED", str(exc)[:200], trace_id=trace_id)
+
+
+async def get_realized_gross(
+    trace_id: str = "", *, trader_id: int | None = None, trader_since: datetime | None = None,
+    session_is_current: Callable[[], bool] | None = None,
+) -> dict[str, Any]:
+    trade_date = datetime.now(ZoneInfo("America/New_York")).date().isoformat()
+    unavailable = {"trade_date": trade_date, "by_symbol": {}, "total": None, "complete": False,
+                   "scope_complete": False, "status": "unavailable"}
+    broker, generation = get_broker_snapshot()
+    try:
+        if type(trader_id) is not int or trader_id <= 0 or (session_is_current and not session_is_current()):
+            return _ok(unavailable, trace_id=trace_id)
+        if broker is None or not await broker.is_connected():
+            return _ok(unavailable, trace_id=trace_id)
+        result = await asyncio.wait_for(
+            broker.get_realized_gross(trade_date, trader_id=trader_id, trader_since=trader_since),
+            timeout=10,
+        )
+        current_broker, current_generation = get_broker_snapshot()
+        if session_is_current and not session_is_current():
+            return _ok(unavailable, trace_id=trace_id)
+        if current_broker is not broker or current_generation != generation or not isinstance(result, dict):
+            return _ok(unavailable, trace_id=trace_id)
+        rows = result.get("by_symbol")
+        if not isinstance(rows, dict):
+            return _ok(unavailable, trace_id=trace_id)
+        by_symbol = {}
+        complete = result.get("complete") is True
+        scope_complete = result.get("scope_complete", complete) is True
+        for symbol, value in rows.items():
+            if not isinstance(symbol, str) or not symbol.strip():
+                complete = False
+                scope_complete = False
+                continue
+            try:
+                amount = Decimal(str(value)) if value is not None else None
+            except InvalidOperation:
+                amount = None
+            by_symbol[symbol] = amount if amount is not None and amount.is_finite() else None
+        complete = complete and scope_complete and all(amount is not None for amount in by_symbol.values())
+        state = {}
+        if not complete:
+            allowed = ("conflict", "unavailable", "pending")
+            reasons = result.get("by_symbol_status")
+            if not isinstance(reasons, dict):
+                reasons = {}
+            reasons = {symbol: reasons[symbol] for symbol, amount in by_symbol.items()
+                       if amount is None and reasons.get(symbol) in allowed}
+            statuses = list(reasons.values())
+            statuses.append(result.get("status"))
+            state["status"] = next((reason for reason in allowed if reason in statuses), "unavailable")
+            if reasons:
+                state["by_symbol_status"] = reasons
+        return _ok({
+            "trade_date": trade_date,
+            "by_symbol": {symbol: str(amount) if amount is not None else None for symbol, amount in by_symbol.items()},
+            "total": str(sum(by_symbol.values(), Decimal(0))) if complete else None,
+            "complete": complete,
+            "scope_complete": scope_complete,
+            **state,
+        }, trace_id=trace_id)
+    except Exception as exc:
+        log.warning("Realized gross query unavailable: %s", type(exc).__name__)
+        return _ok(unavailable, trace_id=trace_id)
+
+
+async def get_account_activity(
+    trade_date: str = "",
+    session_id: str = "",
+    username: str = "",
+    server_id: str = "",
+    trace_id: str = "",
+) -> dict[str, Any]:
+    """Return account-scoped daily executions without exposing order ownership data."""
+    trace_id = _mk_trace_id(trace_id)
+    broker, err = await _get_ready_broker(username, server_id, trace_id)
+    if err:
+        return err
+
+    cap_err = _ensure_capability(
+        broker,
+        "account_activity",
+        "ACCOUNT_ACTIVITY_NOT_SUPPORTED",
+        "does not support account activity query",
+        trace_id,
+    )
+    if cap_err:
+        return cap_err
+
+    query = getattr(broker, "get_account_activity", None)
+    if not callable(query):
+        return _error(
+            "ACCOUNT_ACTIVITY_NOT_SUPPORTED",
+            "Account activity query not supported by this broker",
+            trace_id=trace_id,
+        )
+
+    try:
+        result = await query(trade_date=str(trade_date or ""))
+        if not isinstance(result, dict):
+            return _error(
+                "ACCOUNT_ACTIVITY_UNAVAILABLE",
+                "Account activity response is invalid",
+                trace_id=trace_id,
+                retryable=False,
+            )
+        public = {
+            "trade_date": str(result.get("trade_date") or trade_date or ""),
+            "account_scope": str(result.get("account_scope") or ""),
+            "activity": list(result.get("activity") or []),
+            "quality": str(result.get("quality") or "unavailable"),
+            "observed_at": str(result.get("observed_at") or ""),
+            "last_complete_at": str(result.get("last_complete_at") or ""),
+            "has_trusted_data": bool(result.get("has_trusted_data", False)),
+            "coverage": dict(result.get("coverage") or {}),
+            "reconciliation": dict(result.get("reconciliation") or {}),
+            "retryable": bool(result.get("retryable", False)),
+        }
+        return _ok(public, code="ACCOUNT_ACTIVITY_OK", trace_id=trace_id)
+    except NotImplementedError as exc:
+        return _error("ACCOUNT_ACTIVITY_NOT_SUPPORTED", str(exc), trace_id=trace_id)
+    except Exception as exc:
+        log.error("[%s][%s] ACCOUNT_ACTIVITY_QUERY ERROR: %s", session_id, trace_id, exc)
+        return _error(
+            "ACCOUNT_ACTIVITY_QUERY_FAILED",
+            str(exc)[:200],
+            trace_id=trace_id,
+            retryable=isinstance(exc, (TimeoutError, ConnectionError, OSError)),
+        )

@@ -10,7 +10,7 @@ import re
 import threading
 import time
 from dataclasses import dataclass, field
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 
 try:
     from zoneinfo import ZoneInfo
@@ -46,6 +46,7 @@ class QueryResult:
     data: list[dict] = field(default_factory=list)
     error_code: str = ""
     message: str = ""
+    meta: dict = field(default_factory=dict)
 
 # ── User-visible message sanitization ──────────────────────────────────────────
 _URL_RE = re.compile(r"\b(?:https?|wss?)://[^\s\]\[<>()]+", re.I)
@@ -115,6 +116,12 @@ class TradingSession:
         self._order_cache_fetch_serial = 0
         self._all_orders_cache: list[dict] = []
         self._all_orders_cache_at = 0.0
+        self._activity_cache_lock = threading.Lock()
+        self._activity_cache: dict[tuple[str, str], dict] = {}
+        self._activity_scope = ""
+        self._activity_day = ""
+        self._activity_generation = 0
+        self._account_activity_mode = False
         self._symbol_order_options_lock = threading.Lock()
         self._symbol_order_options: dict[str, dict] = {}
         self.last_login_error: dict = {}
@@ -132,6 +139,8 @@ class TradingSession:
         """绑定/解绑 SE 直连客户端"""
         if se_client is None or se_client is not self._se_client:
             self.clear_symbol_order_options()
+            with self._activity_cache_lock:
+                self._activity_generation += 1
         self._se_client = se_client
 
     def _can_use_se(self) -> bool:
@@ -155,6 +164,8 @@ class TradingSession:
                 "cancel_order": False,
                 "positions": False,
                 "order_query": False,
+                "account_activity": False,
+                "realized_gross": False,
             },
             "read_only": False,
             "account": {},
@@ -183,6 +194,8 @@ class TradingSession:
     def set_broker_detail(self, detail: dict | None = None) -> dict:
         was_connected = bool(getattr(self, "broker_detail", {}).get("connected"))
         self.broker_detail = self._normalize_broker_detail(detail)
+        if self.broker_detail['capabilities'].get('account_activity'):
+            self._account_activity_mode = True
         if was_connected != self.broker_detail["connected"] or not self.broker_detail["connected"]:
             self.clear_symbol_order_options()
         return self.broker_detail
@@ -243,6 +256,12 @@ class TradingSession:
             and self._can_use_se()
             and self.broker_detail.get("connected")
             and (self.broker_detail.get("capabilities") or {}).get(capability, False)
+        )
+
+    def uses_account_activity(self) -> bool:
+        """Keep the account-wide statistics contract during temporary outages."""
+        return not self.mock_mode and (
+            self._account_activity_mode or self.has_broker_capability('account_activity')
         )
 
     def broker_unavailable_message(self, capability: str = "") -> str:
@@ -397,6 +416,12 @@ class TradingSession:
         self.set_broker_detail(None)
         self.invalidate_order_cache()
         self.clear_symbol_order_options()
+        with self._activity_cache_lock:
+            self._activity_generation += 1
+            self._activity_cache.clear()
+            self._activity_scope = ""
+            self._activity_day = ""
+        self._account_activity_mode = False
         self.connected = False
         self.mock_mode = False
 
@@ -520,22 +545,281 @@ class TradingSession:
                     message=self._pos_error,
                 )
 
-            activity = self._calc_today_activity(pos_rows, orders_raw)
-            if any(
-                item.get("realized_today") is None
-                or not math.isfinite(float(item["realized_today"]))
-                for item in activity
-            ):
-                self._pos_error = "券商未返回有效的当日已实现盈亏，持仓数据未更新"
-                return QueryResult(
-                    False,
-                    error_code="POSITION_PNL_UNAVAILABLE",
-                    message=self._pos_error,
-                )
-            return QueryResult(True, activity)
+            return QueryResult(True, self._calc_today_activity(pos_rows, orders_raw))
         except Exception:
             self._pos_error = "持仓查询失败，请稍后刷新"
             return QueryResult(False, error_code="POSITION_QUERY_FAILED", message=self._pos_error)
+
+    def query_positions(self) -> QueryResult:
+        """Fetch broker positions without waiting for order history/activity."""
+        self._pos_error = ""
+        if self.mock_mode:
+            return QueryResult(True, self._mock_positions())
+        if not self.connected:
+            self._pos_error = "交易服务未连接"
+            return QueryResult(False, error_code="CLIENT_DISCONNECTED", message=self._pos_error)
+        try:
+            if not self.has_broker_capability("positions"):
+                self._pos_error = self.broker_unavailable_message("positions")
+                return QueryResult(False, error_code="POSITION_QUERY_NOT_SUPPORTED", message=self._pos_error)
+            response = self._request_se("POSITION_QUERY", {}, timeout=12.0)
+            if not isinstance(response, dict):
+                self._pos_error = "交易服务请求超时或暂不可用"
+                return QueryResult(False, error_code="POSITION_QUERY_TIMEOUT", message=self._pos_error)
+            payload = response.get("payload", {}) or {}
+            if not isinstance(payload, dict):
+                self._pos_error = "持仓响应格式无效"
+                return QueryResult(False, error_code="POSITION_INVALID_DATA", message=self._pos_error)
+            if not payload.get("success"):
+                code = str(payload.get("code") or payload.get("error_code") or "POSITION_QUERY_FAILED")
+                self._pos_error = sanitize(payload.get("message", "持仓查询失败"))
+                return QueryResult(
+                    False, error_code=code, message=self._pos_error,
+                    meta={"retryable": bool(payload.get("retryable", False))},
+                )
+            if "positions" not in payload:
+                self._pos_error = "持仓响应缺少数据"
+                return QueryResult(False, error_code="POSITION_INVALID_DATA", message=self._pos_error)
+            try:
+                rows = self._normalize_position_rows(payload["positions"])
+            except (TypeError, ValueError, OverflowError):
+                self._pos_error = "持仓数据无效，未更新当前持仓"
+                return QueryResult(False, error_code="POSITION_INVALID_DATA", message=self._pos_error)
+            return QueryResult(
+                True,
+                rows,
+                meta={"observed_at": str(payload.get("observed_at") or "")},
+            )
+        except Exception:
+            self._pos_error = "持仓查询失败，请稍后刷新"
+            return QueryResult(
+                False, error_code="POSITION_QUERY_FAILED", message=self._pos_error,
+                meta={"retryable": False},
+            )
+
+    @staticmethod
+    def _normalize_position_rows(pos_rows_raw: list) -> list[dict]:
+        if not isinstance(pos_rows_raw, list):
+            raise ValueError("Position rows must be a list")
+        rows: list[dict] = []
+        for item in pos_rows_raw:
+            if not isinstance(item, dict):
+                raise ValueError("Invalid position row")
+            symbol = str(item.get("symbol") or "").strip().upper()
+            if not symbol or "quantity" not in item:
+                raise ValueError("Position identity or quantity is missing")
+            try:
+                qty = float(item["quantity"])
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError("Position quantity is invalid") from exc
+            if not math.isfinite(qty):
+                raise ValueError("Position quantity is not finite")
+
+            def optional_number(value: object) -> float | None:
+                if value is None:
+                    return None
+                try:
+                    number = float(value)
+                except (TypeError, ValueError, OverflowError):
+                    return None
+                return number if math.isfinite(number) else None
+
+            rows.append({
+                "symbol": symbol,
+                "qty": qty,
+                "direction": str(item.get("direction") or "Long"),
+                "avg_open": optional_number(item.get("average_open_price")) or 0.0,
+                "close_px": optional_number(item.get("close_price")) or 0.0,
+                "unrealized": optional_number(item.get("unrealized")),
+                "realized_today": optional_number(item.get("realized_today")),
+                "qty_bot": 0,
+                "qty_sld": 0,
+                "exes": 0,
+            })
+        return rows
+
+    def query_realized_gross(self) -> dict:
+        if self.mock_mode or not self.has_broker_capability("realized_gross"):
+            return {}
+        day = datetime.datetime.now(self._ET).date().isoformat()
+        response = self._request_se("REALIZED_GROSS_QUERY", {"trade_date": day}, timeout=12.0) or {}
+        payload = response.get("payload") if isinstance(response, dict) else None
+        if not isinstance(payload, dict) or payload.get("success") is not True:
+            return {}
+        if payload.get("trade_date") != day or not isinstance(payload.get("by_symbol"), dict):
+            return {}
+
+        by_symbol = {}
+        for symbol, value in payload["by_symbol"].items():
+            if not isinstance(symbol, str) or not symbol.strip():
+                return {}
+            try:
+                amount = Decimal(value) if isinstance(value, str) else None
+            except InvalidOperation:
+                amount = None
+            by_symbol[symbol.strip().upper()] = amount if amount is not None and amount.is_finite() else None
+        known_amounts = [value for value in by_symbol.values() if value is not None]
+        scope_complete = payload.get("scope_complete", payload.get("complete")) is True
+        complete = scope_complete and payload.get("complete") is True and len(known_amounts) == len(by_symbol)
+        state = {}
+        if not complete:
+            allowed = ("conflict", "unavailable", "pending")
+            status = payload.get("status")
+            state["status"] = status if status in allowed else "unavailable"
+            reasons = payload.get("by_symbol_status")
+            if isinstance(reasons, dict):
+                state["by_symbol_status"] = {
+                    symbol.strip().upper(): reason for symbol, reason in reasons.items()
+                    if isinstance(symbol, str) and reason in allowed
+                    and symbol.strip().upper() in by_symbol and by_symbol[symbol.strip().upper()] is None
+                }
+        return {
+            "trade_date": day,
+            "by_symbol": by_symbol,
+            "complete": complete,
+            "scope_complete": scope_complete,
+            "total": sum(known_amounts, Decimal(0)) if complete else None,
+            **state,
+        }
+
+    def query_account_activity(self, *, trade_date: str = "") -> QueryResult:
+        """Fetch account-wide activity and preserve trusted daily values."""
+        if self.mock_mode:
+            return QueryResult(False, error_code="ACCOUNT_ACTIVITY_NOT_SUPPORTED", message="模拟模式不提供账户成交统计")
+        day = str(trade_date or datetime.datetime.now(self._ET).date().isoformat())
+        with self._activity_cache_lock:
+            if day != self._activity_day:
+                self._activity_generation += 1
+                self._activity_day = day
+            self._activity_cache = {
+                key: value for key, value in self._activity_cache.items()
+                if key == (self._activity_scope, day)
+            }
+            generation = self._activity_generation
+        if not self.connected:
+            return self._activity_failure_with_cache(day, "CLIENT_DISCONNECTED", "交易服务未连接", generation)
+        if not self.has_broker_capability("account_activity"):
+            message = self.broker_unavailable_message("account_activity")
+            return self._activity_failure_with_cache(day, "ACCOUNT_ACTIVITY_NOT_SUPPORTED", message, generation)
+
+        response = self._request_se("DAILY_ACTIVITY_QUERY", {"trade_date": day}, timeout=12.0)
+        with self._activity_cache_lock:
+            if generation != self._activity_generation:
+                return QueryResult(False, error_code='ACCOUNT_ACTIVITY_STALE',
+                    message='交易连接已变化，请重新刷新', meta={'quality':'unavailable','has_trusted_data':False})
+        if not isinstance(response, dict):
+            return self._activity_failure_with_cache(day, "ACCOUNT_ACTIVITY_TIMEOUT", "账户成交统计查询超时", generation)
+        payload = response.get("payload", {}) or {}
+        if not isinstance(payload, dict):
+            return self._activity_failure_with_cache(day, 'ACCOUNT_ACTIVITY_INVALID_DATA',
+                '成交统计响应无效，请重新刷新', generation)
+        if not payload.get("success"):
+            code = str(payload.get("code") or payload.get("error_code") or "ACCOUNT_ACTIVITY_QUERY_FAILED")
+            message = sanitize(payload.get("message", "账户成交统计查询失败"))
+            result = self._activity_failure_with_cache(day, code, message, generation)
+            result.meta["retryable"] = bool(payload.get("retryable", False))
+            return result
+
+        account_scope = str(payload.get("account_scope") or "").strip()
+        with self._activity_cache_lock:
+            if generation != self._activity_generation:
+                return QueryResult(False, error_code='ACCOUNT_ACTIVITY_STALE',
+                    message='交易连接已变化，请重新刷新')
+            if account_scope != self._activity_scope:
+                self._activity_cache.clear()
+            self._activity_scope = account_scope
+
+        if str(payload.get('trade_date') or '') != day:
+            return self._activity_failure_with_cache(day, 'ACCOUNT_ACTIVITY_INVALID_DATE',
+                '成交统计日期不一致，请重新刷新', generation)
+
+        quality = str(payload.get("quality") or "unavailable").strip().lower()
+        try:
+            activity = self._normalize_activity_rows(payload['activity'])
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return self._activity_failure_with_cache(day, 'ACCOUNT_ACTIVITY_INVALID_DATA',
+                '成交统计数据无效，请重新刷新', generation)
+        if (not account_scope or quality not in {'complete', 'partial', 'unavailable'}
+                or not isinstance(payload.get('coverage', {}), dict)
+                or not isinstance(payload.get('reconciliation', {}), dict)):
+            return self._activity_failure_with_cache(day, 'ACCOUNT_ACTIVITY_INVALID_DATA',
+                '成交统计范围或状态无效，请重新刷新', generation)
+        meta = {
+            "trade_date": day,
+            "account_scope": account_scope,
+            "quality": quality,
+            "observed_at": str(payload.get("observed_at") or ""),
+            "last_complete_at": str(payload.get("last_complete_at") or ""),
+            "has_trusted_data": quality == "complete" and payload.get("has_trusted_data") is True,
+            "retryable": bool(payload.get("retryable", False)),
+            "coverage": dict(payload.get("coverage") or {}),
+            "reconciliation": dict(payload.get("reconciliation") or {}),
+        }
+        with self._activity_cache_lock:
+            if generation != self._activity_generation:
+                return QueryResult(False, error_code='ACCOUNT_ACTIVITY_STALE',
+                    message='交易连接已变化，请重新刷新')
+            if account_scope:
+                self._activity_scope = account_scope
+            if account_scope and meta['has_trusted_data']:
+                self._activity_cache[(account_scope, day)] = {
+                    "activity": list(activity),
+                    "meta": dict(meta),
+                }
+            elif account_scope:
+                cached = self._activity_cache.get((account_scope, day))
+                if cached:
+                    activity = list(cached['activity'])
+                    cached_meta = dict(cached.get('meta') or {})
+                    meta.update(has_trusted_data=True,
+                        last_complete_at=cached_meta.get('last_complete_at', ''),
+                        observed_at=(cached_meta.get('observed_at')
+                                     or cached_meta.get('last_complete_at', '')))
+        if quality == "unavailable":
+            return QueryResult(
+                False, activity, error_code="ACCOUNT_ACTIVITY_UNAVAILABLE",
+                message="账户成交统计暂不可用", meta=meta,
+            )
+        return QueryResult(True, activity if meta["has_trusted_data"] else [], meta=meta)
+
+    def _activity_failure_with_cache(
+        self, day: str, code: str, message: str, generation: int | None = None,
+    ) -> QueryResult:
+        with self._activity_cache_lock:
+            if generation is not None and generation != self._activity_generation:
+                return QueryResult(False, error_code='ACCOUNT_ACTIVITY_STALE',
+                    message='交易连接已变化，请重新刷新',
+                    meta={'trade_date': day, 'quality': 'unavailable', 'has_trusted_data': False})
+            cached = self._activity_cache.get((self._activity_scope, day)) if self._activity_scope else None
+        if cached:
+            meta = dict(cached.get("meta") or {})
+            meta.update({"quality": "unavailable", "has_trusted_data": True, "error": message})
+            return QueryResult(False, list(cached.get("activity") or []), error_code=code, message=message, meta=meta)
+        return QueryResult(False, error_code=code, message=message, meta={
+            "trade_date": day,
+            "quality": "unavailable",
+            "has_trusted_data": False,
+        })
+
+    @staticmethod
+    def _normalize_activity_rows(rows: list) -> list[dict]:
+        if not isinstance(rows, list):
+            raise ValueError('Activity rows must be a list')
+        result: list[dict] = []
+        seen = set()
+        for row in rows:
+            if not isinstance(row, dict):
+                raise ValueError('Invalid activity row')
+            symbol = str(row.get("symbol") or "").strip().upper()
+            buy = float(row['buy_quantity'])
+            sell = float(row['sell_quantity'])
+            count = float(row['execution_count'])
+            if (not symbol or symbol in seen or any(not math.isfinite(n) or n < 0
+                    for n in (buy, sell, count)) or not count.is_integer()):
+                raise ValueError('Invalid activity values')
+            seen.add(symbol)
+            result.append({'symbol':symbol, 'qty_bot':buy, 'qty_sld':sell, 'exes':int(count)})
+        return result
 
     def _mock_positions(self) -> list[dict]:
         """模拟模式下的预定义持仓数据"""
@@ -563,8 +847,10 @@ class TradingSession:
                 avg = float(p.get("average_open_price", 0) or 0)
                 cpx = float(p.get("close_price", 0) or 0)
                 dirn = p.get("direction", "Long")
-                raw_realized = p.get("realized_today")
-                real = None if raw_realized is None else float(raw_realized)
+                try:
+                    real = float(p["realized_today"])
+                except (KeyError, TypeError, ValueError, OverflowError):
+                    real = None
                 if real is not None and not math.isfinite(real):
                     real = None
                 pos_map[sym] = dict(
@@ -686,7 +972,7 @@ class TradingSession:
         except Exception:
             pass
 
-        # Step 3: Keep broker P&L authoritative; derive only fill statistics here.
+        # Step 3: Derive fill statistics independently of the realized gross P&L request.
         for sym, trades in ledger.items():
             exes = trades["exes"]
 

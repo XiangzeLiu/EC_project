@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from Trader_Server.api import tastytrade as tt_module
 from Trader_Server.api.tastytrade import TastytradeBroker
+from Trader_Server.services import trading_svc
 
 
 class _DummyClient:
@@ -164,6 +165,33 @@ class TastytradeBrokerSelectionTests(unittest.IsolatedAsyncioTestCase):
             price=Decimal("-0.9533"),
         )
         account.place_order.assert_awaited_once_with(session, built_order, dry_run=False)
+
+    async def test_service_truncation_reaches_tastytrade_sdk_for_buy_and_sell(self):
+        broker = TastytradeBroker()
+        account = SimpleNamespace(
+            place_order=AsyncMock(return_value=SimpleNamespace(
+                order=SimpleNamespace(id="TT-PRICE", status="Received", reject_reason="")
+            ))
+        )
+        broker._get_fresh = AsyncMock(return_value=(object(), account))
+        broker._get_equity = AsyncMock(
+            return_value=SimpleNamespace(build_leg=Mock(return_value=object()))
+        )
+
+        with (
+            patch.object(trading_svc, "_get_ready_broker", AsyncMock(return_value=(broker, None))),
+            patch.object(tt_module, "NewOrder", return_value=SimpleNamespace()) as new_order,
+        ):
+            for action, sign in (("Buy to Open", -1), ("Sell to Close", 1)):
+                for raw, expected in ((0.95339, "0.9533"), (0.99999, "0.9999"), (1.239, "1.23")):
+                    with self.subTest(action=action, price=raw):
+                        result = await trading_svc.place_order({
+                            "symbol": "PENNY", "qty": 10, "price": raw,
+                            "action": action, "order_type": "limit", "tif": "Day",
+                        }, "price-review")
+
+                        self.assertTrue(result["success"])
+                        self.assertEqual(new_order.call_args.kwargs["price"], Decimal(expected) * sign)
 
     async def test_explicit_missing_account_fails_without_fallback(self):
         broker = TastytradeBroker()

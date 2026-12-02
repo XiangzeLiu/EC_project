@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import datetime as dt
 import logging
+import math
 import re
 import sys
 import threading
 import time
 from decimal import Decimal, InvalidOperation, ROUND_DOWN
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from PySide6.QtCore import QAbstractTableModel, QEasingCurve, QEvent, QModelIndex, QObject, QPropertyAnimation, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QContextMenuEvent, QColor, QIcon, QPainter, QPalette, QPen
@@ -62,7 +64,7 @@ log = logging.getLogger("client.ui.main_window")
 from Client.network.http_client import HttpClient
 from Client.services.trading_session import TradingSession, safe_user_message, sanitize
 from Client.ui_qt.action_rate_limiter import ActionRateLimiter
-from Client.ui_qt.order_refresh_coordinator import OrderRefreshCoordinator
+from Client.ui_qt.order_refresh_coordinator import OrderRefreshCoordinator, uses_account_activity
 from Client.ui_qt.quote_subscription_coordinator import QuoteSubscriptionCoordinator
 from Client.ui_qt.ts_connection_coordinator import TSConnectionCoordinator
 from Client.ui_qt.hotkey_config_store import (
@@ -99,6 +101,112 @@ from Client.ui_qt.shortcut_controller import (
 
 
 APP_ICON_PATH = Path(__file__).resolve().parents[1] / "assets" / "icons" / "sc-client.ico"
+
+
+def _current_activity_day() -> str:
+    return dt.datetime.now(ZoneInfo('America/New_York')).date().isoformat()
+
+
+class _ProfitDisplay:
+    """Trusted figures and deadlines for one login and one New York day."""
+
+    grace = 120.0
+    # Equity symbols cannot be empty or '*'. These also expire independently.
+    total = ""
+    scope = "*"
+
+    def __init__(self, day: str):
+        self.day = day
+        self.known: dict[str, tuple[Decimal, float, str]] = {}
+        self.missing: dict[str, tuple[float, str]] = {self.total: (float("inf"), "pending")}
+        self.started = False
+        self.event_symbols: set[str] = set()
+        self.stale: set[str] = set()
+        self.warned = False
+        self.next_expiry = float("inf")
+
+    def start(self, now: float) -> None:
+        if not self.started:
+            self.started = True
+            self.missing = {key: (now, reason) for key, (_, reason) in self.missing.items()}
+
+    def _unknown(self, key: str, now: float, reason: str) -> None:
+        self.known.pop(key, None)
+        self.stale.discard(key)
+        since = self.missing.get(key, (now, reason))[0]
+        self.missing[key] = (since, reason)
+
+    def invalidate(self, symbol: str, now: float) -> None:
+        if symbol:
+            self.event_symbols.add(symbol)
+            self._unknown(symbol, now, "pending")
+        else:
+            for key in list(self.known):
+                self._unknown(key, now, "pending")
+        self._unknown(self.total, now, "pending")
+
+    def update(self, snapshot: dict, now: float) -> None:
+        rows = snapshot.get("by_symbol", {})
+        full_scope = snapshot.get("scope_complete", snapshot.get("complete")) is True
+        reasons = snapshot.get("by_symbol_status", {})
+        reason = snapshot.get("status", "unavailable")
+        stamp = dt.datetime.now().strftime("%H:%M:%S")
+        self.stale = set(self.known)
+        changed = False
+        if full_scope:
+            # A vanished row may be a verified bust. A recently signalled sale
+            # needs an explicit broker result before the default zero is safe.
+            for key in (self.known.keys() | self.missing.keys()) - rows.keys() - self.event_symbols - {self.total, self.scope}:
+                old = self.known.pop(key, None)
+                changed |= old is not None and old[0] != 0
+                self.missing.pop(key, None)
+                self.stale.discard(key)
+        elif reason == "conflict" and not rows:
+            self.invalidate("", now)
+
+        def confirm(key: str, value: Decimal) -> None:
+            self.known[key] = (value, now, stamp)
+            self.missing.pop(key, None)
+            self.stale.discard(key)
+
+        for symbol, amount in rows.items():
+            if amount is None:
+                why = reasons.get(symbol, "unavailable" if reasons else reason)
+                if why == "conflict" or symbol in self.event_symbols or symbol not in self.known:
+                    self._unknown(symbol, now, why)
+                    changed = True
+            else:
+                previous = self.known.get(symbol)
+                changed |= (previous[0] if previous else Decimal(0)) != amount
+                confirm(symbol, amount)
+                self.event_symbols.discard(symbol)
+        if full_scope:
+            confirm(self.scope, Decimal(0))
+        if snapshot.get("complete") and snapshot.get("total") is not None and not self.event_symbols:
+            confirm(self.total, snapshot["total"])
+        elif changed or self.event_symbols or reason == "conflict":
+            self._unknown(self.total, now, reason)
+        elif self.total not in self.known:
+            self._unknown(self.total, now, reason)
+        if not self.stale and not self.missing:
+            self.warned = False
+        self.next_expiry = min((at + self.grace for _, at, _ in self.known.values()), default=float("inf"))
+
+    def expire(self, now: float) -> bool:
+        if now < self.next_expiry:
+            return False
+        expired = [(key, at) for key, (_, at, _) in self.known.items() if now - at >= self.grace]
+        for key, at in expired:
+            self._unknown(key, at, "unavailable")
+        self.next_expiry = min((at + self.grace for _, at, _ in self.known.values()), default=float("inf"))
+        return bool(expired)
+
+    def snapshot(self) -> dict:
+        rows = {key: record[0] for key, record in self.known.items() if key not in (self.total, self.scope)}
+        rows.update((key, None) for key in self.missing if key not in (self.total, self.scope))
+        return {"trade_date": self.day, "by_symbol": rows, "scope_complete": self.scope in self.known,
+                "complete": self.total in self.known and not self.stale and not self.missing,
+                "total": self.known.get(self.total, (None,))[0]}
 
 
 ACTION_LABELS = {
@@ -632,7 +740,12 @@ class TradingTerminalQt(QMainWindow):
             parent=self,
         )
         self._order_refresh.orders_ready.connect(self._update_orders)
+        self._order_refresh.positions_meta_ready.connect(self._update_positions_meta)
         self._order_refresh.positions_ready.connect(self._update_positions)
+        self._order_refresh.activity_ready.connect(self._update_activity)
+        self._order_refresh.realized_gross_started.connect(self._start_profit_read)
+        self._order_refresh.realized_gross_invalidated.connect(self._invalidate_profit)
+        self._order_refresh.realized_gross_ready.connect(self._update_realized_gross)
         self._order_refresh.orders_failed.connect(self._handle_orders_refresh_failed)
         self._order_refresh.positions_failed.connect(self._handle_positions_refresh_failed)
         self._quote_subscriptions = QuoteSubscriptionCoordinator(
@@ -662,6 +775,8 @@ class TradingTerminalQt(QMainWindow):
         self._last_heartbeat = 0.0
         self._last_ui_error_message = ""
         self._last_ui_error_at = 0.0
+        self._refresh_warning_times: dict[str, float] = {}
+        self._refresh_faults: set[str] = set()
         self._last_reconnect_notice_attempt = 0
         self._reconnect_failed = False
         self._auth_warning_shown = False
@@ -670,6 +785,15 @@ class TradingTerminalQt(QMainWindow):
         self._connection_status_label = "OFFLINE"
         self._orders_raw: list[dict] = []
         self._positions_raw: list[dict] = []
+        self._broker_positions_raw: list[dict] = []
+        self._positions_snapshot_received = False
+        self._realized_gross: dict = {}
+        self._profit_display: _ProfitDisplay | None = None
+        self._profit_node = ""
+        self._profit_last_tip = float("-inf")
+        self._positions_observed_at = ""
+        self._activity_by_symbol: dict[str, dict] = {}
+        self._activity_meta: dict = {"quality": "unavailable", "has_trusted_data": False}
         self.current_quote: dict[str, dict] = {}
         self._toast_widgets: list[QFrame] = []
         self._toast_animations: list[QPropertyAnimation] = []
@@ -1441,12 +1565,26 @@ class TradingTerminalQt(QMainWindow):
         stats_layout.setContentsMargins(8, 8, 8, 8)
         stats_layout.setSpacing(8)
         self.metric_shares = self._metric_card("\u4eca\u65e5\u80a1\u6570", "0")
-        self.metric_realized = self._metric_card("\u4eca\u65e5\u5df2\u5b9e\u73b0", "$0.00")
+        self.metric_realized = self._metric_card("\u4eca\u65e5\u5df2\u5b9e\u73b0", "--")
         self.metric_unrealized = self._metric_card("\u5f53\u524d\u672a\u5b9e\u73b0", "$0.00")
         stats_layout.addWidget(self.metric_shares[0])
         stats_layout.addWidget(self.metric_realized[0])
         stats_layout.addWidget(self.metric_unrealized[0])
         body.addWidget(stats)
+
+        self._profit_status_label = QLabel()
+        self._profit_status_label.setStyleSheet(f'color: {theme.TEXT_MUTED}; padding: 2px 8px;')
+        self._profit_status_label.hide()
+        body.addWidget(self._profit_status_label)
+        self._activity_status_label = QLabel('今日成交统计：等待查询')
+        self._activity_status_label.setWordWrap(True)
+        self._activity_status_label.setStyleSheet(f'color: {theme.TEXT_MUTED}; padding: 2px 8px;')
+        self._activity_status_label.hide()
+        body.addWidget(self._activity_status_label)
+        self._positions_status_label = QLabel('持仓：等待查询')
+        self._positions_status_label.setStyleSheet(f'color: {theme.TEXT_MUTED}; padding: 2px 8px;')
+        self._positions_status_label.hide()
+        body.addWidget(self._positions_status_label)
 
         self.positions_model = DataTableModel(["\u4ee3\u7801", "\u4e70\u5165", "\u5356\u51fa", "\u6301\u4ed3", "\u5747\u4ef7", "\u73b0\u4ef7", "\u672a\u5b9e\u73b0", "\u5df2\u5b9e\u73b0", "\u6210\u4ea4"])
         self.positions_table = self._make_table(self.positions_model)
@@ -1539,6 +1677,8 @@ class TradingTerminalQt(QMainWindow):
             except RuntimeError:
                 self._clock = None
         self._check_auth_lifetime()
+        if self._main_ui_built and self._profit_display is not None:
+            self._render_profit(clock_tick=True)
 
     def _check_auth_lifetime(self) -> None:
         session = self.session
@@ -1582,6 +1722,8 @@ class TradingTerminalQt(QMainWindow):
 
     def _poll(self) -> None:
         now = time.time()
+        if self._main_ui_built:
+            self._expire_activity_day()
         if self.session and self.session.connected:
             if now - self._last_heartbeat > HEARTBEAT_INTERVAL / 1000:
                 self._last_heartbeat = now
@@ -1591,6 +1733,7 @@ class TradingTerminalQt(QMainWindow):
                     connected=True,
                     order_query_enabled=self._broker_capability_enabled("order_query"),
                     positions_enabled=self._broker_capability_enabled("positions"),
+                    activity_enabled=uses_account_activity(self.session),
                 )
 
     def _heartbeat_check(self) -> None:
@@ -1603,6 +1746,8 @@ class TradingTerminalQt(QMainWindow):
         self._se_connected = state == "online"
         if state != "online":
             self._order_refresh.reset()
+            if getattr(self, "_profit_display", None) is not None:
+                self._update_realized_gross({})
             self._quote_subscriptions.reset(clear_desired=False)
             self._invalidate_quote_freshness()
             self._cancel_all_pending_orders()
@@ -1767,6 +1912,16 @@ class TradingTerminalQt(QMainWindow):
         self._order_refresh.set_order_mode("live", refresh=False)
         self._orders_raw = []
         self._positions_raw = []
+        self._broker_positions_raw = []
+        self._positions_snapshot_received = False
+        self._realized_gross = {}
+        self._profit_display = None
+        self._profit_node = ""
+        self._profit_last_tip = float("-inf")
+        self._positions_observed_at = ""
+        self._activity_by_symbol = {}
+        self._refresh_faults = set()
+        self._activity_meta = {"quality": "unavailable", "has_trusted_data": False}
         self.current_quote = {}
         self.slots = {}
         self._clock = None
@@ -2146,6 +2301,39 @@ class TradingTerminalQt(QMainWindow):
         self._last_ui_error_at = now
         self._append_log(text, tag)
 
+    def _log_refresh_warning_once(self, category: str, msg: str) -> None:
+        text = localize_user_message(msg)
+        if not text:
+            return
+        now = time.monotonic()
+        warning_times = getattr(self, "_refresh_warning_times", None)
+        if warning_times is None:
+            warning_times = {}
+            self._refresh_warning_times = warning_times
+        faults = getattr(self, "_refresh_faults", None)
+        if faults is None:
+            faults = set()
+            self._refresh_faults = faults
+        if category in faults:
+            return
+        faults.add(category)
+        group = (
+            "broker_refresh_unavailable"
+            if category in {"positions_unavailable", "activity_unavailable"}
+            else category
+        )
+        if now - warning_times.get(group, float("-inf")) < 120.0:
+            return
+        warning_times[group] = now
+        self._append_log(text, "warn")
+
+    def _clear_refresh_warning(self, category: str) -> None:
+        # Keep the last tip time so a recovered/repeated fault still observes
+        # the minimum interval; only the active fault cycle is reset.
+        faults = getattr(self, "_refresh_faults", None)
+        if faults is not None:
+            faults.discard(category)
+
     def _show_weak_tip(self, message: str, level: str = "inf", duration_ms: int = 3000) -> None:
         text = localize_user_message(message)
         if not text or not self._main_ui_built:
@@ -2477,15 +2665,22 @@ class TradingTerminalQt(QMainWindow):
     def _handle_se_message_ui(self, msg: dict) -> None:
         msg_type = msg.get("type", "")
         payload = msg.get("payload", {}) if isinstance(msg.get("payload", {}), dict) else {}
-        if msg_type in ("CONNECT_ACK", "STATUS_RESPONSE"):
+        if msg_type in ("CONNECT_ACK", "STATUS_RESPONSE", "BROKER_STATUS_RESPONSE", "BROKER_STATUS_CHANGE"):
+            status = str(payload.get("status") or "").lower()
             detail = payload.get("broker_detail")
             if self.session and isinstance(detail, dict):
+                was_connected = bool(self.session.broker_detail.get("connected"))
                 self.session.set_broker_detail(detail)
-            self._apply_broker_status_ui()
-        elif msg_type == "BROKER_STATUS_RESPONSE":
-            detail = payload.get("broker_detail")
-            if self.session and isinstance(detail, dict):
-                self.session.set_broker_detail(detail)
+                connected = bool(self.session.broker_detail.get("connected"))
+                if not connected or not was_connected or status in {"reloaded", "reconnected"}:
+                    self._order_refresh.invalidate_gross_connection()
+                    if self._profit_display is not None:
+                        self._update_realized_gross({})
+            elif status in {"disconnected", "connect_failed", "reload_failed", "error", "abandoned"}:
+                self._order_refresh.invalidate_gross_connection()
+                if self._profit_display is not None:
+                    self._update_realized_gross({})
+        if msg_type in ("CONNECT_ACK", "STATUS_RESPONSE", "BROKER_STATUS_RESPONSE"):
             self._apply_broker_status_ui()
         elif msg_type == "QUOTE_DATA":
             self._handle_quote_payload(payload)
@@ -2494,9 +2689,6 @@ class TradingTerminalQt(QMainWindow):
             invalidate_quotes = getattr(self, "_invalidate_quote_freshness", None)
             if callable(invalidate_quotes):
                 invalidate_quotes()
-            detail = payload.get("broker_detail")
-            if self.session and isinstance(detail, dict):
-                self.session.set_broker_detail(detail)
             if self.session and status in {"connected", "reconnected", "reloaded"}:
                 self.session.clear_symbol_order_options()
             self._apply_broker_status_ui()
@@ -3737,62 +3929,382 @@ class TradingTerminalQt(QMainWindow):
     def _refresh_positions(self, *, force_orders: bool = False) -> None:
         self._order_refresh.refresh_positions(force_orders=force_orders)
 
-    def _update_positions(self, positions: list[dict], err: str = "") -> None:
-        self._positions_raw = positions
+    def _update_activity(self, result: dict) -> None:
+        def warn_refresh(category: str, message: str) -> None:
+            logger = getattr(self, "_log_refresh_warning_once", None)
+            if callable(logger):
+                logger(category, message)
+            else:
+                fallback = getattr(self, "_log_user_error_once", None)
+                if callable(fallback):
+                    fallback(message, "warn", window_seconds=120.0)
+
+        payload = dict(result or {})
+        meta = dict(payload.get("meta") or {})
+        if str(meta.get('trade_date') or '') != _current_activity_day():
+            payload['activity'] = []
+            meta = {'trade_date': _current_activity_day(), 'quality': 'unavailable',
+                    'has_trusted_data': False}
+            payload['error'] = '美东日期已变化，等待今日成交统计'
+        self._activity_meta = meta
+        self._activity_by_symbol = {
+            str(item.get("symbol") or "").strip().upper(): dict(item)
+            for item in payload.get("activity") or []
+            if isinstance(item, dict) and str(item.get("symbol") or "").strip()
+        }
+        quality = str(meta.get("quality") or "unavailable").lower()
+        trusted = bool(meta.get("has_trusted_data"))
+        last_complete_at = str(meta.get("last_complete_at") or "").strip()
+        observed_at = str(meta.get("observed_at") or "").strip()
+        status_time = last_complete_at or observed_at
+        status_suffix = f"（结果时间：{status_time}）" if status_time else ""
+        reconciliation = dict(meta.get("reconciliation") or {})
+        reconciliation_state = str(reconciliation.get("state") or "unavailable").lower()
+        reconciliation_suffix = ""
+        positions_observed_at = str(getattr(self, "_positions_observed_at", "") or "")
+        same_observation = bool(
+            observed_at
+            and positions_observed_at
+            and observed_at == positions_observed_at
+            and str(reconciliation.get("observed_at") or "") == observed_at
+        )
+        reconciliation_proven = all(
+            reconciliation.get(key) is True
+            for key in (
+                "evidence_complete",
+                "opening_position_complete",
+                "execution_coverage_complete",
+                "non_trade_changes_complete",
+            )
+        )
+        if (
+            reconciliation_state == "mismatch"
+            and quality == "complete"
+            and trusted
+            and bool(getattr(self, "_positions_snapshot_received", False))
+            and same_observation
+            and reconciliation_proven
+        ):
+            reconciliation_suffix = "；持仓对账不平"
+            warn_refresh(
+                "reconciliation_mismatch",
+                "今日成交与持仓对账不平，请核对期初仓位及非交易变动",
+            )
+        elif reconciliation_state == "mismatch":
+            reconciliation_suffix = "；持仓对账待核对"
+        elif reconciliation_state in {"partial", "unavailable"}:
+            reconciliation_suffix = "；持仓对账资料不完整"
+        elif reconciliation_state == "balanced":
+            TradingTerminalQt._clear_refresh_warning(self, "reconciliation_mismatch")
+        if quality == "complete" and trusted:
+            TradingTerminalQt._clear_refresh_warning(self, "account_activity_partial")
+            TradingTerminalQt._clear_refresh_warning(self, "activity_unavailable")
+        if quality == "partial":
+            TradingTerminalQt._clear_refresh_warning(self, "activity_unavailable")
+            detail = '显示最近一次可信结果' if trusted else '暂无可信结果'
+            warn_refresh(
+                "account_activity_partial",
+                f"今日成交统计不完整，{detail}{status_suffix}",
+            )
+        elif quality == "unavailable" and not trusted:
+            message = str(payload.get("error") or "今日成交统计暂不可用")
+            warn_refresh("activity_unavailable", message)
+        elif quality == "unavailable" and trusted:
+            warn_refresh(
+                "activity_unavailable",
+                f"今日成交统计暂不可刷新，显示最近一次可信结果{status_suffix}",
+            )
+        if quality == "complete" and trusted:
+            activity_status = f"今日成交统计：完整{status_suffix}"
+        elif trusted:
+            quality_text = {"partial": "不完整", "unavailable": "暂不可用"}.get(
+                quality, quality or "不可用"
+            )
+            activity_status = f"今日成交统计：{quality_text}，显示最近一次可信结果{status_suffix}"
+        else:
+            quality_text = '不完整' if quality == 'partial' else '不可用'
+            activity_status = f"今日成交统计：{quality_text}，暂无可信结果{status_suffix}"
+        activity_status += reconciliation_suffix
+        coverage_meta = meta.get("coverage")
+        coverage_meta = coverage_meta if isinstance(coverage_meta, dict) else {}
+        coverage_note = str(coverage_meta.get("note") or "").strip()
+        activity_tooltip = activity_status
+        if coverage_note:
+            activity_tooltip += "\n" + coverage_note
+        label = getattr(self, '_activity_status_label', None)
+        if label is not None:
+            label.setText(activity_status)
+            label.setVisible(True)
+        for widget in (
+            getattr(self, "positions_table", None),
+            (getattr(self, "metric_shares", (None,))[0] if getattr(self, "metric_shares", None) else None),
+        ):
+            set_tooltip = getattr(widget, "setToolTip", None)
+            if callable(set_tooltip):
+                set_tooltip(activity_tooltip)
+        if hasattr(self, 'positions_model'):
+            self._update_positions(getattr(self, '_broker_positions_raw', []), activity_only=True)
+
+    def _expire_activity_day(self) -> None:
+        day = str(getattr(self, '_activity_meta', {}).get('trade_date') or '')
+        if day and day != _current_activity_day():
+            self._update_activity({'activity': [], 'meta': {
+                'trade_date': _current_activity_day(), 'quality': 'unavailable',
+                'has_trusted_data': False}, 'error': '美东日期已变化，等待今日成交统计'})
+        display = getattr(self, "_profit_display", None)
+        gross_day = display.day if display else getattr(self, "_realized_gross", {}).get("trade_date")
+        if gross_day and gross_day != _current_activity_day():
+            self._profit_display = None
+            self._realized_gross = {}
+            self._order_refresh.invalidate_gross_connection()
+            self._render_profit()
+
+    def _start_profit_read(self, day: str, *, requested: bool = True) -> None:
+        if day != _current_activity_day():
+            return
+        node = self._se_server_id or self._profit_node
+        current = self._profit_display
+        new_scope = current is None or current.day != day or node != self._profit_node
+        if new_scope:
+            self._profit_node = node
+            self._profit_display = _ProfitDisplay(day)
+        if requested:
+            self._profit_display.start(time.monotonic())
+        if new_scope:
+            self._render_profit()
+
+    def _invalidate_profit(self, symbols: set[str]) -> None:
+        self._start_profit_read(_current_activity_day(), requested=False)
+        now = time.monotonic()
+        for symbol in symbols:
+            self._profit_display.invalidate(symbol, now)
+        self._render_profit()
+
+    def _update_realized_gross(self, snapshot: dict) -> None:
+        day = _current_activity_day()
+        if snapshot and snapshot.get("trade_date") != day:
+            return
+        self._start_profit_read(day, requested=False)
+        self._profit_display.update(snapshot, time.monotonic())
+        self._render_profit()
+
+    def _render_profit(self, *, clock_tick: bool = False) -> None:
+        state = self._profit_display
+        now = time.monotonic()
+        text = ""
+        if state is not None and state.day == _current_activity_day():
+            expired = state.expire(now)
+            overdue = state.started and any(now - since >= state.grace for since, _ in state.missing.values())
+            if overdue and not state.warned and now - self._profit_last_tip >= state.grace:
+                conflict = any(reason == "conflict" for _, reason in state.missing.values())
+                message = "部分利润数据待核对" if conflict else "利润数据暂未更新，将自动重试"
+                self._show_weak_tip(message, "warn")
+                self._profit_last_tip = now
+                state.warned = True
+            if clock_tick and not expired:
+                return
+            self._realized_gross = state.snapshot()
+            if state.stale:
+                _, _, stamp = min((state.known[key] for key in state.stale), key=lambda record: record[1])
+                text = f"利润上次更新 {stamp}"
+            elif state.missing:
+                text = "部分利润数据待核对" if any(reason == "conflict" for _, reason in state.missing.values()) else "利润数据待更新"
+        else:
+            self._realized_gross = {}
+        label = getattr(self, "_profit_status_label", None)
+        if label is not None:
+            label.setText(text)
+            label.setVisible(bool(text))
+        if hasattr(self, 'positions_model'):
+            self._update_positions(self._broker_positions_raw, activity_only=True)
+
+    def _update_positions_meta(self, meta: dict) -> None:
+        self._positions_observed_at = str((meta or {}).get("observed_at") or "")
+
+    @staticmethod
+    def _parse_observation_time(value: str) -> dt.datetime | None:
+        try:
+            parsed = dt.datetime.fromisoformat(str(value or ""))
+        except (TypeError, ValueError):
+            return None
+        if parsed.tzinfo is None:
+            return None
+        return parsed.astimezone(dt.UTC)
+
+    def _update_positions(
+        self, positions: list[dict], err: str = "", *, activity_only: bool = False,
+    ) -> None:
+        activity_meta = dict(getattr(self, "_activity_meta", {}) or {})
+        activity_by_symbol = dict(getattr(self, "_activity_by_symbol", {}) or {})
+        activity_supported = uses_account_activity(getattr(self, 'session', None))
+        if activity_meta.get('trade_date') != _current_activity_day():
+            activity_meta = {'has_trusted_data': False}
+            activity_by_symbol = {}
+        gross = getattr(self, "_realized_gross", {})
+        if gross.get("trade_date") != _current_activity_day():
+            gross = {}
+        gross_by_symbol = gross.get("by_symbol", {})
+        default_realized = Decimal(0) if gross.get("scope_complete", gross.get("complete")) is True else None
+        if not activity_only and not err:
+            self._broker_positions_raw = [dict(item) for item in positions or [] if isinstance(item, dict)]
+            self._positions_snapshot_received = True
+            TradingTerminalQt._clear_refresh_warning(self, "positions_unavailable")
+        display_positions = [dict(item) for item in getattr(self, '_broker_positions_raw', [])]
+        positions_known = bool(getattr(self, '_positions_snapshot_received', False))
+        shares_complete = positions_known
+        label = getattr(self, '_positions_status_label', None)
+        if label is not None:
+            label.setVisible(activity_supported)
+            if not activity_only:
+                observed_at = str(getattr(self, "_positions_observed_at", "") or "")
+                parsed_at = TradingTerminalQt._parse_observation_time(observed_at)
+                shown_time = parsed_at.astimezone().strftime("%H:%M:%S") if parsed_at else observed_at
+                if err and positions_known:
+                    status = "刷新失败，显示上次数据" + (f"（数据时间：{shown_time}）" if shown_time else "")
+                elif err:
+                    status = "暂不可用"
+                else:
+                    status = "已刷新" + (f" {shown_time}" if shown_time else "")
+                label.setText("持仓：" + status)
+        if activity_supported and bool(activity_meta.get("has_trusted_data")):
+            present = {str(item.get("symbol") or "").strip().upper() for item in display_positions}
+            positions_at = TradingTerminalQt._parse_observation_time(
+                str(getattr(self, "_positions_observed_at", "") or "")
+            )
+            activity_at = TradingTerminalQt._parse_observation_time(
+                str(activity_meta.get("observed_at") or activity_meta.get("last_complete_at") or "")
+            )
+            positions_confirm_flat = bool(
+                positions_known
+                and positions_at
+                and activity_at
+                and positions_at >= activity_at
+            )
+            for symbol in activity_by_symbol:
+                if symbol not in present:
+                    display_positions.append({
+                        "symbol": symbol,
+                        "qty": 0 if positions_confirm_flat else None,
+                        "direction": "—",
+                        "avg_open": 0,
+                        "close_px": 0,
+                        "unrealized": 0.0 if positions_confirm_flat else None,
+                    })
+        self._positions_raw = display_positions
         if err:
-            self._log_user_error_once(f"Position fetch failed: {err}")
+            logger = getattr(self, "_log_refresh_warning_once", None)
+            if callable(logger):
+                logger("positions_unavailable", f"持仓刷新失败：{localize_user_message(err)}")
+            else:
+                fallback = getattr(self, "_log_user_error_once", None)
+                if callable(fallback):
+                    fallback(f"持仓刷新失败：{localize_user_message(err)}", "warn", window_seconds=120.0)
         rows = []
         total_shares = 0
-        total_realized = 0.0
         total_unrealized = 0.0
-        for position in positions:
+        unrealized_complete = positions_known
+        for position in display_positions:
             sym = position.get("symbol", "")
-            qty = int(float(position.get("qty", 0) or 0))
+            raw_qty = position.get('qty')
+            qty = float(raw_qty) if raw_qty is not None else None
+            if qty is not None and qty.is_integer():
+                qty = int(qty)
             avg = float(position.get("avg_open", 0) or 0)
             close_px = float(self._latest_quote_snapshot(sym).get("last", position.get("close_px", 0)) or 0)
-            realized = float(position.get("realized_today", 0) or 0)
+            realized = gross_by_symbol.get(str(sym).strip().upper(), default_realized)
             direction = position.get("direction", "")
             if qty and avg and close_px:
                 unrealized = round((close_px - avg) * abs(qty) * (1 if direction == "Long" else -1), 2)
             else:
-                unrealized = float(position.get("unrealized", 0) or 0)
-            total_shares += abs(qty)
-            total_realized += realized
-            total_unrealized += unrealized
+                raw_unrealized = position.get("unrealized")
+                try:
+                    unrealized = None if raw_unrealized is None else float(raw_unrealized)
+                except (TypeError, ValueError):
+                    unrealized = None
+            if unrealized is None or not math.isfinite(unrealized):
+                unrealized_complete = False
+                unrealized = None
+            if qty is not None:
+                total_shares += abs(qty)
+            else:
+                shares_complete = False
+            if unrealized is not None:
+                total_unrealized += unrealized
+            if activity_supported:
+                activity = activity_by_symbol.get(str(sym).strip().upper())
+                if bool(activity_meta.get("has_trusted_data")):
+                    qty_bot = activity.get("qty_bot", 0) if activity else 0
+                    qty_sld = activity.get("qty_sld", 0) if activity else 0
+                    exes = activity.get("exes", 0) if activity else 0
+                else:
+                    qty_bot = qty_sld = exes = "--"
+            else:
+                qty_bot = int(position.get("qty_bot", 0) or 0)
+                qty_sld = int(position.get("qty_sld", 0) or 0)
+                exes = position.get("exes", 0)
+
+            def quantity_display(value):
+                if value == "--":
+                    return value
+                try:
+                    number = float(value or 0)
+                    return int(number) if number.is_integer() else number
+                except (TypeError, ValueError):
+                    return "--"
+
             rows.append([
                 sym,
-                int(position.get("qty_bot", 0) or 0),
-                int(position.get("qty_sld", 0) or 0),
-                qty,
+                quantity_display(qty_bot),
+                quantity_display(qty_sld),
+                qty if qty is not None else '--',
                 f"{avg:.4f}" if avg else "--",
                 f"{close_px:.2f}" if close_px else "--",
-                f"{unrealized:+.2f}",
-                f"{realized:+.2f}",
-                position.get("exes", 0),
+                f"{unrealized:+.2f}" if unrealized is not None else "--",
+                f"{realized:+.2f}" if realized is not None else "--",
+                quantity_display(exes),
             ])
+        displayed_symbols = {str(row[0]).strip().upper() for row in rows}
+        for symbol, realized in gross_by_symbol.items():
+            if symbol not in displayed_symbols:
+                amount = f"{realized:+.2f}" if realized is not None else "--"
+                rows.append([symbol, "--", "--", "--", "--", "--", "--", amount, "--"])
         self.positions_model.set_rows(rows)
-        self.metric_shares[1].setText(str(total_shares))
-        self.metric_realized[1].setText(f"${total_realized:+.2f}")
-        self.metric_unrealized[1].setText(f"${total_unrealized:+.2f}")
+        self.metric_shares[1].setText(str(total_shares) if shares_complete else '--')
+        total_realized = gross.get("total")
+        self.metric_realized[1].setText(
+            f"${total_realized:+.2f}" if total_realized is not None else "--"
+        )
+        self.metric_unrealized[1].setText(f"${total_unrealized:+.2f}" if unrealized_complete else '--')
 
     def _handle_positions_refresh_failed(self, message: str) -> None:
-        self._log_user_error_once(
-            f"持仓刷新失败，显示上次数据：{localize_user_message(message)}",
-            "warn",
+        label = getattr(self, '_positions_status_label', None)
+        if label is not None and uses_account_activity(self.session):
+            label.setVisible(True)
+            observed_at = str(getattr(self, "_positions_observed_at", "") or "")
+            parsed_at = TradingTerminalQt._parse_observation_time(observed_at)
+            shown_time = parsed_at.astimezone().strftime("%H:%M:%S") if parsed_at else observed_at
+            status = (
+                "刷新失败，显示上次数据" + (f"（数据时间：{shown_time}）" if shown_time else "")
+                if self._positions_snapshot_received
+                else "暂不可用，暂无有效快照"
+            )
+            label.setText("持仓：" + status)
+        self._log_refresh_warning_once(
+            "positions_unavailable",
+            f"持仓刷新失败：{localize_user_message(message)}",
         )
 
     def _on_position_double_clicked(self, index: QModelIndex) -> None:
-        row = index.row()
-        if 0 <= row < len(self._positions_raw):
-            sym = str(self._positions_raw[row].get("symbol", "")).strip().upper()
-            slot = self._active_slot()
-            if sym and slot:
-                panel_id = slot.panel_id
-                if slot.symbol and slot.symbol.findText(sym) < 0:
-                    slot.symbol.addItem(sym)
-                if slot.symbol:
-                    slot.symbol.setCurrentText(sym)
-                self._on_symbol_enter(panel_id)
+        if not index.isValid():
+            return
+        sym = str(index.siblingAtColumn(0).data() or "").strip().upper()
+        slot = self._active_slot()
+        if sym and slot:
+            if slot.symbol and slot.symbol.findText(sym) < 0:
+                slot.symbol.addItem(sym)
+            if slot.symbol:
+                slot.symbol.setCurrentText(sym)
+            self._on_symbol_enter(slot.panel_id)
 
     def _on_server_disconnect(self) -> None:
         if self.session and self.session.is_auth_expired():

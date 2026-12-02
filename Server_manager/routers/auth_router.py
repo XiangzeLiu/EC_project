@@ -221,6 +221,8 @@ async def verify_client_token(request: Request):
         "ok": True,
         "valid": True,
         "username": username,
+        "trader_id": account.get("id"),
+        "trader_since": account.get("created_at"),
         "token_type": "client",
         "server_id": node_server_id,
         "allowed": True,

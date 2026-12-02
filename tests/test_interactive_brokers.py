@@ -3,7 +3,7 @@ import datetime
 import time
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from Client.services import trading_session as trading_session_module
 from Client.services.trading_session import TradingSession
@@ -17,7 +17,8 @@ from Trader_Server.api.interactive_brokers import (
     _tif_from_ib,
     _tif_to_ib,
 )
-from Trader_Server.services import config_sync, heartbeat as heartbeat_service, ib_registration_validation, trading_svc
+from Trader_Server.services import config_sync, ib_registration_validation, trading_svc
+from Trader_Server.services import heartbeat as heartbeat_service
 
 
 class InteractiveBrokersAdapterTests(unittest.TestCase):
@@ -105,9 +106,10 @@ class InteractiveBrokersAdapterTests(unittest.TestCase):
             "updated_at": "2026-07-29T12:00:00+00:00",
         }
         fills = {
-            ("order", 41): [
-                {"fill_price": "189.25", "quantity": "10", "filled_at": "2026-07-29T12:00:00+00:00"}
-            ]
+            ("perm", "U123", 99): [{
+                "contract": contract, "perm_id": 99,
+                "fill": {"fill_price": "189.25", "quantity": "10", "filled_at": "2026-07-29T12:00:00+00:00"},
+            }]
         }
         serialized = broker._serialize_order(item, fills)
         self.assertEqual(serialized["id"], "41")
@@ -141,9 +143,10 @@ class InteractiveBrokersAdapterTests(unittest.TestCase):
             "remaining": 0,
         }
         fills = {
-            ("order", 42): [
-                {"fill_price": "0.95339", "quantity": "10", "filled_at": ""}
-            ]
+            ("perm", "U123", 100): [{
+                "contract": item["contract"], "perm_id": 100,
+                "fill": {"fill_price": "0.95339", "quantity": "10", "filled_at": ""},
+            }]
         }
 
         serialized = broker._serialize_order(item, fills)
@@ -207,6 +210,73 @@ class InteractiveBrokersAdapterTests(unittest.TestCase):
 
 
 class InteractiveBrokersRuntimeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_request_and_order_ids_use_the_gateway_floor_without_reuse(self):
+        if not hasattr(ib_module, "_IBApp"):
+            self.skipTest("ibapi is not installed")
+        app = ib_module._IBApp(asyncio.get_running_loop(), asyncio.Queue())
+        with self.assertRaisesRegex(RuntimeError, "nextValidId"):
+            app.allocate_order_id()
+
+        app._on_next_valid_id(7000)
+        self.assertEqual(app.next_request_id(), 7000)
+        self.assertEqual(app.allocate_order_id(), 7001)
+
+        app._on_next_valid_id(6000)
+        self.assertEqual(app.next_request_id(), 7002)
+        app._on_next_valid_id(8000)
+        self.assertEqual(app.allocate_order_id(), 8000)
+        self.assertEqual(app.next_request_id(), 8001)
+
+    async def test_activity_errors_do_not_reach_orders_or_cancellations(self):
+        if not hasattr(ib_module, "_IBApp"):
+            self.skipTest("ibapi is not installed")
+        loop = asyncio.get_running_loop()
+        app = ib_module._IBApp(loop, asyncio.Queue())
+        app._on_next_valid_id(1001)
+        order_id = app.allocate_order_id()
+        submit, cancel = loop.create_future(), loop.create_future()
+        app._submit_waiters[order_id] = submit
+        app._cancel_waiters[order_id] = cancel
+        app.known_orders[order_id] = {
+            "order": SimpleNamespace(totalQuantity=100), "contract": object(),
+            "filled": 0, "status": "Submitted",
+        }
+        app.reqExecutions = Mock(side_effect=lambda req_id, _filter: app._on_error(req_id, 321, "Query failed"))
+
+        with self.assertRaisesRegex(IBRequestError, "Query failed"):
+            await app.request_activity_executions("U1", timeout=0.1)
+        self.assertNotEqual(app.reqExecutions.call_args.args[0], order_id)
+        self.assertFalse(submit.done())
+        self.assertFalse(cancel.done())
+        self.assertEqual(app.known_orders[order_id]["status"], "Submitted")
+        request_id = app.next_request_id()
+        app._on_next_valid_id(10)
+        self.assertGreater(app.allocate_order_id(), request_id)
+
+        app._on_error(order_id, 202, "Cancelled")
+        self.assertEqual(cancel.result()["status"], "Cancelled")
+        self.assertFalse(submit.done())
+
+    async def test_late_execution_query_reports_cannot_trigger_live_refresh(self):
+        if not hasattr(ib_module, "_IBApp"):
+            self.skipTest("ibapi is not installed")
+        queue = asyncio.Queue()
+        app = ib_module._IBApp(asyncio.get_running_loop(), asyncio.Queue(), position_event_queue=queue)
+        app.reqExecutions = Mock()
+
+        with self.assertRaises(TimeoutError):
+            await app.request_activity_executions("U1", timeout=0.01)
+        req_id = app.reqExecutions.call_args.args[0]
+        contract = SimpleNamespace(symbol="AVX")
+        execution = SimpleNamespace(acctNumber="U1", orderId=7, time="20261112 10:00:00 UTC")
+        self.assertFalse(app._execution_waiters)
+        app._on_exec_details(req_id, contract, execution)
+        app._on_exec_details_end(req_id)
+        self.assertTrue(queue.empty())
+        for live_id in (-1, 0):
+            app._on_exec_details(live_id, contract, execution)
+            self.assertEqual(queue.get_nowait()["reason"], "execution")
+
     async def test_error_callback_normalizes_current_and_legacy_ibapi_signatures(self):
         if not hasattr(ib_module, "_IBApp"):
             self.skipTest("ibapi is not installed")
@@ -778,7 +848,7 @@ class InteractiveBrokersRuntimeTests(unittest.IsolatedAsyncioTestCase):
                     {"account": "U123", "contract": option, "position": 1, "average_cost": 10},
                 ]
 
-            async def request_portfolio(self, account_id):
+            def get_cached_portfolio(self, account_id):
                 self.requested_account = account_id
                 return {
                     "101": {
@@ -821,7 +891,7 @@ class InteractiveBrokersRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(positions[1]["quantity"], 0.0)
         self.assertEqual(positions[1]["realized_today"], 100.0)
 
-    async def test_positions_fail_when_ib_portfolio_enrichment_is_unavailable(self):
+    async def test_positions_remain_available_when_ib_portfolio_enrichment_is_unavailable(self):
         aapl = SimpleNamespace(symbol="AAPL", secType="STK", currency="USD")
 
         class FakeApp:
@@ -832,12 +902,45 @@ class InteractiveBrokersRuntimeTests(unittest.IsolatedAsyncioTestCase):
             async def request_positions(self):
                 return [{"account": "U123", "contract": aapl, "position": 5, "average_cost": 100}]
 
-            async def request_portfolio(self, _account_id):
-                raise TimeoutError("portfolio request timed out")
+            def get_cached_portfolio(self, _account_id):
+                raise RuntimeError("portfolio cache unavailable")
 
         broker = InteractiveBrokersAdapterTests._ready_broker(FakeApp())
-        with self.assertRaisesRegex(TimeoutError, "portfolio request timed out"):
-            await broker.get_positions()
+        positions = await broker.get_positions()
+
+        self.assertEqual(len(positions), 1)
+        self.assertEqual(positions[0]["symbol"], "AAPL")
+        self.assertEqual(positions[0]["quantity"], 5.0)
+        self.assertIsNone(positions[0]["realized_today"])
+
+    async def test_positions_remain_available_when_realized_pnl_is_missing(self):
+        aapl = SimpleNamespace(symbol="AAPL", secType="STK", currency="USD")
+
+        class FakeApp:
+            @staticmethod
+            def isConnected():
+                return True
+
+            async def request_positions(self):
+                return [{"account": "U123", "contract": aapl, "position": 5, "average_cost": 100}]
+
+            def get_cached_portfolio(self, _account_id):
+                return {
+                    "101": {
+                        "contract": aapl,
+                        "average_cost": 101.25,
+                        "market_price": 110.5,
+                        "unrealized_pnl": 46.25,
+                    },
+                }
+
+        broker = InteractiveBrokersAdapterTests._ready_broker(FakeApp())
+        positions = await broker.get_positions()
+
+        self.assertEqual(len(positions), 1)
+        self.assertEqual(positions[0]["symbol"], "AAPL")
+        self.assertEqual(positions[0]["average_open_price"], 101.25)
+        self.assertIsNone(positions[0]["realized_today"])
 
     async def test_place_order_builds_official_ib_order_for_limit_and_market(self):
         contract = SimpleNamespace(symbol="AAPL", secType="STK", currency="USD")
@@ -887,6 +990,7 @@ class InteractiveBrokersRuntimeTests(unittest.IsolatedAsyncioTestCase):
         limit_ioc_result = await broker.place_order(
             {
                 "symbol": "AAPL",
+                "_trader_id": 91,
                 "qty": 4,
                 "price": 190.75,
                 "action": "Buy to Open",
@@ -924,7 +1028,7 @@ class InteractiveBrokersRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(limit_ioc_order.lmtPrice, 190.75)
         self.assertEqual(limit_ioc_order.tif, "IOC")
         self.assertFalse(limit_ioc_order.outsideRth)
-        self.assertEqual(limit_ioc_order.orderRef, "EC:BTO")
+        self.assertEqual(limit_ioc_order.orderRef, "EC:BTO:91")
 
     async def test_sub_dollar_limit_price_reaches_ib_order_unchanged(self):
         contract = SimpleNamespace(symbol="PENNY", secType="STK", currency="USD")
@@ -1073,6 +1177,66 @@ class InteractiveBrokersRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([item["id"] for item in live_orders], ["1"])
         self.assertEqual(app.completed_requests, 1)
         self.assertEqual(app.execution_requests, ["U123"])
+
+    async def test_order_fills_use_perm_identity_and_contract_before_order_number(self):
+        contract = SimpleNamespace(symbol="AAPL", secType="STK", currency="USD", conId=1)
+        other = SimpleNamespace(symbol="MSFT", secType="STK", currency="USD", conId=2)
+        order = SimpleNamespace(
+            orderId=11, permId=101, clientId=1, account="U123", orderRef="EC:BTO",
+            totalQuantity=5, orderType="LMT", lmtPrice=1, tif="DAY", outsideRth=False,
+        )
+        item = {"order_id": 11, "perm_id": 101, "order": order, "contract": contract,
+                "status": "Filled", "filled": 5, "remaining": 0}
+
+        def execution(exec_contract, perm_id, client_id, quantity, order_id=11):
+            return {"contract": exec_contract, "execution": SimpleNamespace(
+                acctNumber="U123", permId=perm_id, clientId=client_id, orderId=order_id,
+                shares=quantity, price=1, time="20261112 09:30:00 UTC",
+            )}
+
+        app = SimpleNamespace(
+            isConnected=lambda: True, known_orders={},
+            request_open_orders=AsyncMock(return_value=[item]),
+            request_completed_orders=AsyncMock(return_value=[]),
+            request_executions=AsyncMock(return_value=[
+                execution(contract, 999, 2, 100),
+                execution(other, 101, 1, 200),
+                execution(contract, 101, 1, 5, order_id=999),
+            ]),
+        )
+        broker = InteractiveBrokersAdapterTests._ready_broker(app)
+
+        orders = await broker.get_orders("all")
+
+        self.assertEqual([fill["quantity"] for fill in orders[0]["legs"][0]["fills"]], ["5"])
+
+    async def test_order_fill_fallback_requires_account_client_and_order_identity(self):
+        contract = SimpleNamespace(symbol="AAPL", secType="STK", currency="USD")
+        order = SimpleNamespace(
+            orderId=11, permId=0, clientId=1, account="U123", orderRef="EC:BTO",
+            totalQuantity=5, orderType="LMT", lmtPrice=1, tif="DAY", outsideRth=False,
+        )
+        item = {"order_id": 11, "order": order, "contract": contract,
+                "status": "Filled", "filled": 5, "remaining": 0}
+        executions = [{"contract": contract, "execution": SimpleNamespace(
+            acctNumber="U123", permId=0, clientId=client_id, orderId=11,
+            shares=quantity, price=1, time="20261112 09:30:00 UTC",
+        )} for client_id, quantity in [(2, 100), (1, 5)]]
+        app = SimpleNamespace(
+            isConnected=lambda: True, known_orders={},
+            request_open_orders=AsyncMock(return_value=[item]),
+            request_completed_orders=AsyncMock(return_value=[]),
+            request_executions=AsyncMock(return_value=executions),
+        )
+        broker = InteractiveBrokersAdapterTests._ready_broker(app)
+
+        orders = await broker.get_orders("all")
+
+        self.assertEqual([fill["quantity"] for fill in orders[0]["legs"][0]["fills"]], ["5"])
+
+        del order.clientId
+        orders = await broker.get_orders("all")
+        self.assertEqual(orders[0]["legs"][0]["fills"], [])
 
     async def test_cancel_order_only_allows_orders_owned_by_this_ts(self):
         def order_item(order_id, account="U123", order_ref="EC:BTO"):
@@ -1422,18 +1586,19 @@ class InteractiveBrokersClientCompatibilityTests(unittest.TestCase):
         self.assertTrue(zero_result.success)
         self.assertEqual(zero_result.data[0]["realized_today"], 0.0)
 
-    def test_client_rejects_missing_broker_pnl_instead_of_calculating_gross(self):
+    def test_client_preserves_positions_when_broker_pnl_is_missing(self):
         session = self._ib_session()
         responses = iter([
-            {"payload": {"success": True, "positions": [{"symbol": "AAPL", "realized_today": None}]}},
+            {"payload": {"success": True, "positions": [{"symbol": "AAPL", "quantity": 10}]}},
             {"payload": {"success": True, "orders": []}},
         ])
         session._request_se = lambda *_args, **_kwargs: next(responses)
 
         result = session.query_today_activity(force_orders=True)
 
-        self.assertFalse(result.success)
-        self.assertEqual(result.error_code, "POSITION_PNL_UNAVAILABLE")
+        self.assertTrue(result.success)
+        self.assertEqual(result.data[0]["qty"], 10)
+        self.assertIsNone(result.data[0]["realized_today"])
 
     def test_client_today_activity_counts_only_actual_partial_fills(self):
         session = self._ib_session()

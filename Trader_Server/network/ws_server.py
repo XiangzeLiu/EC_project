@@ -9,6 +9,7 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+from datetime import datetime
 from typing import Any, Callable
 
 from fastapi import WebSocket, WebSocketDisconnect
@@ -226,6 +227,8 @@ async def handle_client_connection(ws: WebSocket):
             'last_pong': time.time(),
             'username': username,
             'server_id': server_id,
+            'trader_id': auth_ctx.get('trader_id'),
+            'trader_since': auth_ctx.get('trader_since'),
             'client_token': client_token,
             'connection_id': connection_id or session_id,
             'last_auth_check': time.time(),
@@ -402,9 +405,16 @@ async def _validate_client_token(
                 'server_id': data.get('server_id', state.server_id),
                 'token_type': data.get('token_type', 'client'),
             }
+        trader_id = data.get('trader_id')
+        try:
+            created = datetime.fromisoformat(data.get('trader_since') or '')
+        except (TypeError, ValueError):
+            created = None
         return {
             'valid': True,
             'allowed': bool(data.get('allowed', True)),
+            'trader_id': trader_id if type(trader_id) is int and trader_id > 0 else None,
+            'trader_since': created if created and created.utcoffset() is not None else None,
             'username': data.get('username', ''),
             'server_id': data.get('server_id', state.server_id),
             'token_type': data.get('token_type', 'client'),
@@ -437,6 +447,9 @@ async def _replace_existing_node_connections(ws: WebSocket, username: str, serve
         },
     }
     for existing in targets:
+        previous = _connections.get(existing, {})
+        previous['profit_session_replaced'] = True
+    for existing in targets:
         await _send_json_locked(existing, notice)
         try:
             await existing.close(code=_FORCE_DISCONNECT_CODE, reason='new_client_connection')
@@ -459,12 +472,15 @@ async def _revalidate_connection(ws: WebSocket) -> bool:
         recheck_username=str(meta.get('username') or ''),
         connection_id=str(meta.get('connection_id') or ''),
     )
-    if result.get('valid') and result.get('allowed', True):
-        return True
     reason = str(result.get('reason') or 'auth_invalid')
+    if result.get('valid') and result.get('allowed', True):
+        if result.get('trader_id') == meta.get('trader_id'):
+            return True
+        reason = 'trader_identity_changed'
     if reason in _TRANSIENT_AUTH_ERRORS or reason.startswith('http_5'):
         log.warning('Client token recheck deferred after transient error: %s', reason)
         return True
+    meta['auth'] = False
     error_code = 'AUTH_EXPIRED' if reason == 'auth_expired' else 'AUTH_INVALID'
     await _send_error(ws, error_code, 'Client authentication is no longer valid')
     try:
@@ -611,6 +627,7 @@ async def _handle_order_submit(msg: dict[str, Any], sid: str, trace_id: str = ''
     result = await place_order(
         params=payload,
         session_id=sid,
+        trader_id=(conn or {}).get('trader_id'),
         username=(conn or {}).get('username', ''),
         server_id=(conn or {}).get('server_id', state.server_id),
         trace_id=trace_id,
@@ -684,6 +701,59 @@ async def _handle_order_query(msg: dict[str, Any], sid: str, trace_id: str = '',
     }
 
 
+async def _handle_daily_activity_query(
+    msg: dict[str, Any],
+    sid: str,
+    trace_id: str = '',
+    conn: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    from ..services.trading_svc import get_account_activity
+
+    payload = msg.get('payload', {})
+    result = await get_account_activity(
+        trade_date=str(payload.get('trade_date') or ''),
+        session_id=sid,
+        username=(conn or {}).get('username', ''),
+        server_id=(conn or {}).get('server_id', state.server_id),
+        trace_id=trace_id,
+    )
+    return {
+        'type': 'DAILY_ACTIVITY_RESPONSE',
+        'id': msg.get('id', ''),
+        'timestamp': int(time.time() * 1000),
+        'payload': result,
+    }
+
+
+async def _handle_realized_gross_query(msg: dict[str, Any], sid: str, trace_id: str = '', conn: dict[str, Any] | None = None) -> dict[str, Any]:
+    from ..services.trading_svc import get_realized_gross
+
+    username = (conn or {}).get('username')
+    server_id = (conn or {}).get('server_id')
+    trader_id = (conn or {}).get('trader_id')
+
+    def session_is_current() -> bool:
+        if not username or not server_id or not sid:
+            return False
+        # A replacement session is registered before the old socket finishes closing.
+        for current in reversed(_connections.values()):
+            if current.get('server_id') == server_id:
+                return (current.get('auth') is True and not current.get('profit_session_replaced')
+                        and current.get('session_id') == sid
+                        and current.get('username') == username
+                        and current.get('trader_id') == trader_id)
+        return False
+
+    return {
+        'type': 'REALIZED_GROSS_RESPONSE',
+        'id': msg.get('id', ''),
+        'timestamp': int(time.time() * 1000),
+        'payload': await get_realized_gross(trace_id=trace_id, trader_id=trader_id,
+                                            trader_since=(conn or {}).get('trader_since'),
+                                            session_is_current=session_is_current),
+    }
+
+
 async def _handle_quote_subscribe(msg: dict[str, Any], sid: str, trace_id: str = '', conn: dict[str, Any] | None = None) -> dict[str, Any]:
     from ..services.quote_provider import handle_subscribe, handle_unsubscribe
 
@@ -733,16 +803,25 @@ _MESSAGE_HANDLERS: dict[str, Callable[..., Any]] = {
     'ORDER_CANCEL': _handle_order_cancel,
     'POSITION_QUERY': _handle_position_query,
     'ORDER_QUERY': _handle_order_query,
+    'DAILY_ACTIVITY_QUERY': _handle_daily_activity_query,
+    'REALIZED_GROSS_QUERY': _handle_realized_gross_query,
     'QUOTE_SUBSCRIBE': _handle_quote_subscribe,
     'BROKER_STATUS_QUERY': _handle_broker_status_query,
 }
 
 
-async def broadcast_message(message: dict[str, Any] | str):
+async def broadcast_message(message: dict[str, Any] | str, *, profit_owner: int | None = None):
     text = json.dumps(message, ensure_ascii=False) if isinstance(message, dict) else message
+    account_refresh = None
+    if profit_owner is not None and isinstance(message, dict):
+        account_refresh = json.dumps({
+            "type": "POSITION_INVALIDATED", "id": message["id"], "timestamp": message["timestamp"],
+            "payload": {"event_id": message["id"], "reason": "account_update"},
+        })
     disconnected: list[WebSocket] = []
-    for ws in list(_connections.keys()):
-        if not await _send_text_locked(ws, text):
+    for ws, meta in list(_connections.items()):
+        outgoing = account_refresh if account_refresh and meta.get("trader_id") != profit_owner else text
+        if not await _send_text_locked(ws, outgoing):
             disconnected.append(ws)
 
     for ws in disconnected:

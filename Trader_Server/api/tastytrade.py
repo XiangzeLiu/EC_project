@@ -13,15 +13,30 @@ import datetime
 import hashlib
 import logging
 import time
+from collections import OrderedDict
+from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation, ROUND_DOWN
 from typing import Any
 from zoneinfo import ZoneInfo
 
 from .base import BaseBrokerAPI, FinanceCollectionSkipped
+from .ib_gross import GrossFill, symbol_gross
+from .order_owner import legacy_order_owner, tt_order_owner, tt_order_ref
 
 log = logging.getLogger("trader_server.api.tastytrade")
 QUOTE_STREAM_MAX_AGE_SECONDS = 6 * 60 * 60
 QUOTE_STREAM_IDLE_SECONDS = 15 * 60
+REALIZED_GROSS_TIMEOUT_SECONDS = 4.0
+REALIZED_GROSS_PAGE_SIZE = 250
+REALIZED_GROSS_ORDER_PAGE_SIZE = 200
+REALIZED_GROSS_LIVE_PAGE_SIZE = 100
+REALIZED_GROSS_MAX_PAGES = 5
+REALIZED_GROSS_MAX_COST_LOOKUPS = 24
+REALIZED_GROSS_MAX_ROWS = 100000
+REALIZED_GROSS_CACHE_SIZE = 4096
+REALIZED_GROSS_CACHE_SECONDS = 120
+REALIZED_GROSS_DETAIL_TIMEOUT = 2.0
+_CLOSED_ORDER_STATES = {"cancelled", "expired", "rejected", "removed", "filled"}
 # SDK 导入标记
 _SDK_AVAILABLE = False
 _DX_AVAILABLE = False
@@ -32,6 +47,7 @@ try:
     from tastytrade.order import (
         NewOrder, OrderAction, OrderTimeInForce, OrderType, PlacedOrder,
     )
+    from tastytrade.utils import validate_response
     try:
         from tastytrade.dxfeed import Quote as DXQuote
         _DX_AVAILABLE = True
@@ -42,6 +58,7 @@ except ImportError:
     AlertStreamer = None
     CurrentPosition = None
     PlacedOrder = None
+    validate_response = None
     DXQuote = None
     log.warning("Tastytrade SDK not available, TastytradeBroker will be non-functional")
 
@@ -143,6 +160,396 @@ def _is_equity_transaction(transaction: Any) -> bool:
     """Keep phase-one accounting scoped to US equity trades only."""
     instrument_type = _enum_text(getattr(transaction, "instrument_type", None)).lower()
     return not instrument_type or instrument_type == "equity"
+
+
+def _equity_trade(transaction: Any) -> bool:
+    return (
+        _enum_text(getattr(transaction, "transaction_type", None)).lower() == "trade"
+        and _enum_text(getattr(transaction, "instrument_type", None)).lower() == "equity"
+    )
+
+
+def _positive_decimal(value: Any) -> Decimal | None:
+    try:
+        number = Decimal(str(value))
+    except (InvalidOperation, TypeError, ValueError):
+        return None
+    return number if number.is_finite() and number > 0 else None
+
+
+def _transaction_fill(transaction: Any) -> tuple[Decimal, Decimal] | None:
+    quantity = _positive_decimal(getattr(transaction, "quantity", None))
+    price = _positive_decimal(getattr(transaction, "price", None))
+    value = getattr(transaction, "value", None)
+    gross_value = _positive_decimal(str(value).lstrip("-"))
+    if quantity is not None and price is not None and gross_value is not None:
+        if abs(gross_value - quantity * price) <= Decimal("0.005"):
+            return quantity, price
+    return None
+
+
+def _on_et_day(executed: Any, day: datetime.date) -> bool | None:
+    if not isinstance(executed, datetime.datetime) or executed.utcoffset() is None:
+        return None
+    return executed.astimezone(ZoneInfo("America/New_York")).date() == day
+
+
+def _stock_fill_totals(leg: Any, day: datetime.date | None) -> tuple[Decimal | None, Decimal | None]:
+    """A missing fill list is not a broker-confirmed zero."""
+    fills = getattr(leg, "fills", None)
+    if fills is None:
+        return None, None
+    quantity, value = Decimal(0), Decimal(0)
+    seen = {}
+    for fill in fills:
+        executed = getattr(fill, "filled_at", None)
+        if day is not None:
+            same_day = _on_et_day(executed, day)
+            if same_day is None:
+                return None, None
+            if not same_day:
+                continue
+        qty = _positive_decimal(getattr(fill, "quantity", None))
+        price = _positive_decimal(getattr(fill, "fill_price", None))
+        if qty is None:
+            return None, None
+        identity = getattr(fill, "ext_exec_id", None) or getattr(fill, "fill_id", None)
+        if identity:
+            signature = (executed, qty, price)
+            if identity in seen:
+                if seen[identity] != signature:
+                    return None, None
+                continue
+            seen[identity] = signature
+        quantity += qty
+        value = value + qty * price if value is not None and price is not None else None
+    return quantity, value
+
+
+@dataclass(frozen=True)
+class _GrossPage:
+    rows: list
+    pagination: dict | None
+
+
+class _GrossReadSession:
+    """Use the SDK session without discarding the gross read's paging metadata."""
+    def __init__(self, session: Any):
+        self.session = session
+
+    @staticmethod
+    def _normalize(row: dict) -> dict:
+        lots = row.get("lots")
+        return row | {"lots": [lots]} if isinstance(lots, dict) else row
+
+    async def _paginate(self, model: type, url: str, params: dict) -> _GrossPage:
+        await self.session.refresh()
+        response = await self.session._client.get(url, params={key: value for key, value in params.items()
+                                                              if value is not None})
+        validate_response(response)
+        payload = response.json()
+        data = payload.get("data")
+        rows = data.get("items") if isinstance(data, dict) else None
+        if not isinstance(rows, list) or len(rows) > REALIZED_GROSS_MAX_ROWS:
+            raise ValueError("Invalid TT gross page")
+        return _GrossPage([model(**self._normalize(row)) for row in rows],
+                          payload.get("pagination"))
+
+    async def live_order_page(self, account, offset: int) -> _GrossPage:
+        return await self._paginate(PlacedOrder, f"/accounts/{account.account_number}/orders/live", {
+            "page-offset": offset, "per-page": REALIZED_GROSS_LIVE_PAGE_SIZE,
+        })
+
+    async def _get(self, url: str) -> dict:
+        return self._normalize(await self.session._get(url))
+
+
+def _gross_signature(transaction: Any, *, lots: bool = True) -> tuple:
+    """Only facts affecting stock profit; broker fee estimates are not revisions."""
+    fields = ('id', 'account_number', 'transaction_type', 'instrument_type', 'symbol',
+              'action', 'quantity', 'price', 'executed_at', 'order_id', 'reverses_id',
+              'ext_exec_id', 'cost_basis_reconciliation_date')
+    values = tuple(getattr(transaction, field, None) for field in fields)
+    values += (_transaction_fill(transaction),)
+    if lots:
+        lot_values = [(str(getattr(lot, 'id', '') or ''), getattr(lot, 'transaction_id', None),
+                       _positive_decimal(getattr(lot, 'quantity', None)),
+                       _positive_decimal(getattr(lot, 'price', None)),
+                       _enum_text(getattr(lot, 'quantity_direction', None)).lower(),
+                       getattr(lot, 'executed_at', None))
+                      for lot in getattr(transaction, 'lots', None) or ()]
+        values += (tuple(sorted(lot_values, key=repr)),)
+    return values
+
+
+def _gross_page_signature(row) -> tuple:
+    if not hasattr(row, "legs"):
+        return _gross_signature(row)
+    return (row.id, row.account_number, getattr(row, "external_identifier", None),
+            getattr(row, "status", None), getattr(row, "updated_at", None),
+            tuple((leg.symbol, leg.action, leg.instrument_type,
+                   tuple((getattr(fill, "fill_id", None), getattr(fill, "ext_exec_id", None),
+                          getattr(fill, "filled_at", None), getattr(fill, "quantity", None),
+                          getattr(fill, "fill_price", None))
+                         for fill in getattr(leg, "fills", None) or ()))
+                  for leg in row.legs))
+
+
+def _order_trader(order, account_number, executed_at=None):
+    reference = getattr(order, "external_identifier", None)
+    if reference:
+        return tt_order_owner(reference)
+    return legacy_order_owner("TT", account_number, getattr(order, "id", None), executed_at,
+                              placed_at=getattr(order, "received_at", None))
+
+
+class _GrossPages:
+    """An unfinished read resumes next refresh; completed reads are never a live cache."""
+
+    def __init__(self):
+        self.rows: list = []
+        self.offset = 0
+        self.complete = False
+        self._totals: tuple[int, int, int] | None = None
+        self._seen_ids: set[int] = set()
+        self._head: tuple | None = None
+
+    def _accept(self, page: _GrossPage, page_size: int) -> bool:
+        ids = tuple(getattr(row, "id", None) for row in page.rows)
+        if any(type(item) is not int or item <= 0 for item in ids):
+            return False
+        if len(ids) != len(set(ids)) or self._seen_ids.intersection(ids):
+            return False
+        if self.offset == 0:
+            self._head = tuple(_gross_page_signature(row) for row in page.rows)
+        pagination = page.pagination
+        if pagination is None:
+            self.complete = self.offset == 0 and len(ids) < page_size
+            return self.complete
+        if not isinstance(pagination, dict):
+            return False
+        page_offset, per_page, total_items, total_pages = (
+            pagination.get(key) for key in ("page-offset", "per-page", "total-items", "total-pages")
+        )
+        if (any(type(value) is not int or value < 0 for value in (page_offset, per_page, total_items, total_pages))
+                or page_offset != self.offset or per_page <= 0 or total_items > REALIZED_GROSS_MAX_ROWS):
+            return False
+        totals = (per_page, total_items, total_pages)
+        item_offset = self.offset * per_page
+        expected_pages = (total_items + per_page - 1) // per_page
+        if ((self._totals is not None and self._totals != totals)
+                or total_pages not in ({0, 1} if not total_items else {expected_pages})
+                or pagination.get("item-offset", item_offset) != item_offset
+                or pagination.get("current-item-count", len(ids)) != len(ids)
+                or item_offset > total_items or len(ids) > per_page
+                or len(self.rows) + len(ids) > total_items):
+            return False
+        last = self.offset + 1 >= total_pages
+        if ((last and len(self.rows) + len(ids) != total_items)
+                or (not last and len(ids) != per_page)):
+            return False
+        self.complete = last
+        self._totals = totals
+        self._seen_ids.update(ids)
+        return True
+
+    async def read(self, loader, ensure_current, deadline: float, *, page_size: int, on_page=None) -> bool:
+        for _ in range(REALIZED_GROSS_MAX_PAGES):
+            if self.complete:
+                return True
+            ensure_current()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            try:
+                page = await asyncio.wait_for(loader(self.offset), timeout=remaining)
+            except TimeoutError:
+                return False
+            ensure_current()
+            if isinstance(page, _GrossPage):
+                if not self._accept(page, page_size):
+                    self.__init__()
+                    return False
+                rows = page.rows
+            else:
+                rows = page
+            if not isinstance(rows, list) or len(self.rows) + len(rows) > REALIZED_GROSS_MAX_ROWS:
+                raise FinanceCollectionSkipped('GROSS_CAPACITY', 'Gross page capacity exceeded')
+            if isinstance(page, list):
+                self.complete = len(rows) < page_size
+            self.rows.extend(rows)
+            self.offset += 1
+            if on_page is not None:
+                on_page(rows)
+        return self.complete
+
+    async def verify_head(self, loader, ensure_current, deadline: float, *, page_size: int) -> bool:
+        if self._head is None:
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        try:
+            head = await asyncio.wait_for(loader(0), timeout=remaining)
+        except TimeoutError:
+            return False
+        ensure_current()
+        reference = _GrossPages()
+        if isinstance(head, _GrossPage):
+            if (reference._accept(head, page_size)
+                    and reference._totals == self._totals and reference._head == self._head):
+                return True
+        self.__init__()
+        return False
+
+
+def _realized_sell_gross(
+    sale: Any, buys: dict[int, Any], consumed: dict[int, Decimal],
+    verified_lots: frozenset[str] = frozenset(),
+) -> Decimal | None:
+    fill = _transaction_fill(sale)
+    lots = getattr(sale, "lots", None)
+    if fill is None or not isinstance(lots, list) or not lots:
+        return None
+    sell_qty, sell_price = fill
+    matched_qty = Decimal(0)
+    matched_cost = Decimal(0)
+    seen: set[str] = set()
+    matched_by_trade: dict[int, Decimal] = {}
+    for lot in lots:
+        lot_id = str(getattr(lot, "id", "") or "")
+        buy_id = getattr(lot, "transaction_id", None)
+        buy = buys.get(buy_id)
+        buy_fill = _transaction_fill(buy)
+        lot_qty = _positive_decimal(getattr(lot, "quantity", None))
+        lot_price = _positive_decimal(getattr(lot, "price", None))
+        if (
+            not lot_id or lot_id in seen or buy_fill is None or lot_qty is None
+            or _enum_text(getattr(lot, "quantity_direction", None)).lower() != "long"
+            or getattr(buy, "symbol", None) != getattr(sale, "symbol", None)
+            or getattr(buy, "account_number", None) != getattr(sale, "account_number", None)
+            or not _equity_trade(buy)
+            or _enum_text(getattr(buy, "action", None)).lower() not in {"buy", "buy to open"}
+            or getattr(buy, "reverses_id", None)
+        ):
+            return None
+        buy_qty, buy_price = buy_fill
+        purchased = getattr(buy, "executed_at", None)
+        sold = getattr(sale, "executed_at", None)
+        if (
+            lot_price is None or (lot_price != buy_price and lot_id not in verified_lots)
+            or not isinstance(purchased, datetime.datetime) or purchased.utcoffset() is None
+            or not isinstance(sold, datetime.datetime) or sold.utcoffset() is None
+            or purchased > sold
+        ):
+            return None
+        seen.add(lot_id)
+        used_qty = matched_by_trade.get(buy_id, Decimal(0)) + lot_qty
+        if consumed.get(buy_id, Decimal(0)) + used_qty > buy_qty:
+            return None
+        matched_by_trade[buy_id] = used_qty
+        matched_qty += lot_qty
+        matched_cost += lot_qty * buy_price
+    if matched_qty != sell_qty:
+        return None
+    for buy_id, quantity in matched_by_trade.items():
+        consumed[buy_id] = consumed.get(buy_id, Decimal(0)) + quantity
+    return sell_qty * sell_price - matched_cost
+
+
+def _order_confirms_execution(order: Any, trade: Any) -> bool:
+    """Corroborate a specific transaction using the originating order's execution."""
+    execution_id = getattr(trade, 'ext_exec_id', None)
+    if not execution_id or order is None or order.account_number != trade.account_number:
+        return False
+    matches = [fill for leg in order.legs
+               if leg.symbol == trade.symbol and leg.instrument_type == trade.instrument_type
+               and leg.action == trade.action
+               for fill in getattr(leg, 'fills', None) or ()
+               if getattr(fill, 'ext_exec_id', None) == execution_id]
+    return (len(matches) == 1 and matches[0].filled_at == trade.executed_at
+            and (_positive_decimal(matches[0].quantity), _positive_decimal(matches[0].fill_price))
+            == _transaction_fill(trade))
+
+
+def _lot_allocation(trade: Any) -> tuple:
+    # Price updates can be checked against the original buy. Contradictory
+    # allocations or quantities have no public version ordering.
+    return tuple(sorted(((lot.id, lot.transaction_id, lot.quantity, lot.quantity_direction)
+                         for lot in trade.lots), key=repr))
+
+
+def _stock_movements(rows):
+    for tx in rows:
+        if (not _equity_trade(tx)
+                and (_enum_text(getattr(tx, 'transaction_type', None)).lower() in {'receive deliver', 'administrative transfer'}
+                     or _positive_decimal(str(getattr(tx, 'quantity', None)).lstrip('-')) is not None)):
+            yield getattr(tx, 'symbol', None) or getattr(tx, 'underlying_symbol', None), getattr(tx, 'executed_at', None)
+
+
+def _profit_from_opening_history(rows, symbols, midnight, opened_at, positions, account_number):
+    """Recover only allocation-independent profit from the account's complete lifetime activity."""
+    if not isinstance(positions, list):
+        return {}
+    fills = {symbol: {} for symbol in symbols}
+    invalid = set()
+    last_movement = {}
+    for name, stamp in _stock_movements(rows):
+        if not isinstance(stamp, datetime.datetime) or stamp.utcoffset() is None or stamp >= midnight:
+            if not name:
+                return {}
+            invalid.add(name)
+        else:
+            last_movement[name] = max(last_movement.get(name, stamp), stamp)
+    for tx in rows:
+        if not _equity_trade(tx):
+            continue
+        symbol = getattr(tx, 'symbol', None)
+        if not symbol:
+            return {}
+        if symbol not in fills or symbol in invalid:
+            continue
+        tx_id = getattr(tx, 'id', None)
+        side = _enum_text(getattr(tx, 'action', None)).lower()
+        stamp = getattr(tx, 'executed_at', None)
+        cutoff = max((t for t in (last_movement.get(symbol), last_movement.get(None)) if t), default=None)
+        if cutoff is not None and isinstance(stamp, datetime.datetime) and stamp.utcoffset() is not None and stamp < cutoff:
+            continue
+        trade = _transaction_fill(tx)
+        if (type(tx_id) is not int or tx_id <= 0 or trade is None
+                or side not in {'buy', 'buy to open', 'sell', 'sell to close'}
+                or not isinstance(stamp, datetime.datetime) or stamp.utcoffset() is None or stamp < opened_at or stamp == cutoff
+                or getattr(tx, 'reverses_id', None) or getattr(tx, 'cost_basis_reconciliation_date', None)):
+            invalid.add(symbol)
+            continue
+        fill = GrossFill(symbol, 0, stamp, 'buy' if side.startswith('buy') else 'sell',
+                         trade[0], trade[1], str(tx_id), True, False)
+        if fills[symbol].setdefault(tx_id, fill) != fill:
+            invalid.add(symbol)
+    quantities = {}
+    for position in positions:
+        if getattr(position, 'account_number', None) != account_number:
+            return {}
+        if _enum_text(getattr(position, 'instrument_type', None)).lower() != 'equity':
+            continue
+        symbol = getattr(position, 'symbol', None)
+        if not symbol:
+            return {}
+        qty = getattr(position, 'quantity', None)
+        if (symbol in quantities or not isinstance(qty, Decimal) or not qty.is_finite() or qty < 0
+                or (qty and _enum_text(getattr(position, 'quantity_direction', None)).lower() != 'long')):
+            invalid.add(symbol)
+        else:
+            quantities[symbol] = qty
+    result = {}
+    for symbol in fills.keys() - invalid:
+        history = list(fills[symbol].values())
+        # After a past inventory movement the subsequent transactions may begin
+        # from flat only when their net equals the independently read holding.
+        amount = symbol_gross(history, quantities.get(symbol, Decimal(0)), midnight, {})
+        if amount is not None:
+            result[symbol] = amount
+    return result
 
 
 def _transaction_execution_key(
@@ -392,6 +799,10 @@ class TastytradeBroker(BaseBrokerAPI):
     """
 
     @classmethod
+    def capabilities(cls) -> dict[str, bool]:
+        return {**super().capabilities(), "realized_gross": True}
+
+    @classmethod
     def credential_profiles(cls) -> list[tuple[str, ...]]:
         return [("token", "secret")]
 
@@ -450,6 +861,20 @@ class TastytradeBroker(BaseBrokerAPI):
         self._account_event_restart_task: asyncio.Task | None = None
         self._account_event_lock = asyncio.Lock()
         self._finance_lock = asyncio.Lock()
+        self._realized_gross_lock = asyncio.Lock()
+        self._gross_scope = None
+        self._gross_scan = None
+        self._gross_prior = None
+        self._gross_personal_prior = OrderedDict()
+        self._gross_details: OrderedDict = OrderedDict()
+        self._gross_attempts: OrderedDict = OrderedDict()
+        self._gross_used: dict[Any, float] = {}
+        self._gross_confirmed_sales: dict[str, dict[int, tuple]] = {}
+        self._gross_observed_sales: dict[str, set[int]] = {}
+        self._gross_observed_full = False
+        self._gross_watch_scope = None
+        self._gross_watched_orders = {}
+        self._gross_watch_full = False
         self._trade_activity = 0
         self._finance_equity_open_cache: dict[str, float] = {}
         self._last_connect_detail: dict[str, Any] = {}
@@ -618,6 +1043,18 @@ class TastytradeBroker(BaseBrokerAPI):
 
     async def disconnect(self) -> None:
         """断开连接，清除缓存"""
+        self._gross_scope = self._gross_scan = None
+        self._gross_prior = None
+        self._gross_personal_prior.clear()
+        self._gross_details.clear()
+        self._gross_attempts.clear()
+        self._gross_used.clear()
+        self._gross_confirmed_sales.clear()
+        self._gross_observed_sales.clear()
+        self._gross_observed_full = False
+        self._gross_watched_orders.clear()
+        self._gross_watch_scope = None
+        self._gross_watch_full = False
         await self.stop_account_events()
         await self._stop_quote_stream()
         session = self._session
@@ -773,11 +1210,73 @@ class TastytradeBroker(BaseBrokerAPI):
                     pass
         return total
 
+    def _select_gross_watch(self, day: datetime.date) -> None:
+        scope = (id(self._session), id(self._account), day)
+        previous = self._gross_watch_scope
+        if scope == previous:
+            return
+        if previous and previous[:2] == scope[:2] and previous[2] < day:
+            # The order may close before the first new-day read. Keep only
+            # still-live GTC identities, without carrying yesterday's fills.
+            self._gross_watched_orders = {
+                key: (fact[0], None, None, False, True)
+                for key, fact in self._gross_watched_orders.items() if fact[4]
+            }
+        else:
+            self._gross_watched_orders.clear()
+        self._gross_watch_scope = scope
+        self._gross_watch_full = False
+
+    def _watch_gross_order(self, order: Any, day: datetime.date) -> None:
+        """Remember sell evidence that may disappear from the live/day listings."""
+        self._select_gross_watch(day)
+        order_id = getattr(order, 'id', None)
+        if not isinstance(order_id, int) or order_id <= 0:
+            return
+        updated = getattr(order, 'updated_at', None)
+        stamp = updated if isinstance(updated, datetime.datetime) and updated.utcoffset() is not None else None
+        status = _enum_text(getattr(order, 'status', None)).lower()
+        terminal_today = status in _CLOSED_ORDER_STATES and _on_et_day(stamp, day) is True
+        open_gtc = (status not in _CLOSED_ORDER_STATES
+                    and _enum_text(getattr(order, 'time_in_force', None)).upper().startswith('GTC'))
+        for leg in getattr(order, 'legs', None) or ():
+            if (_enum_text(getattr(leg, 'instrument_type', None)).lower() != 'equity'
+                    or _enum_text(getattr(leg, 'action', None)).lower() not in {'sell', 'sell to close'}):
+                continue
+            qty, value = _stock_fill_totals(leg, day)
+            fills = getattr(leg, 'fills', None)
+            needs_dated_fill = terminal_today and status == 'filled' and not fills
+            prior_fills_only = terminal_today and qty == 0 and bool(fills)
+            key = (order_id, leg.symbol)
+            previous = self._gross_watched_orders.get(key)
+            if not (open_gtc or needs_dated_fill or qty or prior_fills_only or previous):
+                continue
+            if needs_dated_fill:
+                qty, value = None, None  # Wait for dated fills on this order.
+            if previous and previous[0] is not None and (stamp is None or stamp < previous[0]):
+                continue
+            if previous and previous[0] == stamp and previous[1] and not qty:
+                continue  # Sparse repeat of the same version cannot erase dated fills.
+            if not previous and len(self._gross_watched_orders) >= REALIZED_GROSS_CACHE_SIZE:
+                self._gross_watch_full = True
+                continue
+            self._gross_watched_orders[key] = (stamp, qty, value, needs_dated_fill, open_gtc)
+
     def _handle_order_alert(self, order: Any) -> None:
         account_number = str(getattr(order, "account_number", "") or "")
         selected = str(getattr(self._account, "account_number", "") or "")
         if selected and account_number != selected:
             return
+        legs = getattr(order, 'legs', None) or []
+        equity_leg = (legs[0] if len(legs) == 1
+                      and _enum_text(getattr(legs[0], 'instrument_type', None)).lower() == 'equity' else None)
+        avg_fill_price = 0.0
+        if equity_leg is not None:
+            qty, value = _stock_fill_totals(equity_leg, None)
+            if qty and value is not None:
+                avg_fill_price = float(value / qty)
+        if selected and self._connected:
+            self._watch_gross_order(order, datetime.datetime.now(ZoneInfo("America/New_York")).date())
         status = str(getattr(order, "status", "") or "")
         filled = self._filled_quantity(order)
         try:
@@ -793,14 +1292,17 @@ class TastytradeBroker(BaseBrokerAPI):
             status = "Routing"
         elif status == "Cancel Requested":
             status = "Cancelling"
+        owner = _order_trader(order, selected, getattr(order, "updated_at", None))
         self._on_order_event({
+            **({"_profit_owner": owner} if owner is not None else {}),
             "order_id": str(getattr(order, "id", "") or ""),
             "symbol": str(getattr(order, "underlying_symbol", "") or "").upper(),
             "status": status,
             "status_message": str(getattr(order, "reject_reason", "") or ""),
             "filled_qty": filled,
             "remaining_qty": remaining,
-            "avg_fill_price": 0.0,
+            "avg_fill_price": avg_fill_price,
+            "action": _enum_text(getattr(equity_leg, 'action', None)),
             "can_cancel": bool(getattr(order, "cancellable", False)),
             "updated_at": str(getattr(order, "updated_at", "") or ""),
         })
@@ -919,6 +1421,9 @@ class TastytradeBroker(BaseBrokerAPI):
                 legs=[leg], price=signed,
             )
             sdk_price = str(signed)
+
+        if order_params.get("_trader_id") is not None:
+            order.external_identifier = tt_order_ref(order_params["_trader_id"])
 
         log.info(
             "[ORDER_DIAG][TT_SUBMIT] symbol=%s action=%s qty=%s client_price=%s sdk_price=%s order_type=%s tif=%s route=%s hidden=%s is_buy=%s",
@@ -1115,10 +1620,7 @@ class TastytradeBroker(BaseBrokerAPI):
                 except ValueError:
                     realized_date = None
 
-            raw_realized = getattr(p, "realized_day_gain", None)
-            if raw_realized is None:
-                raise RuntimeError("Tastytrade daily realized P&L is unavailable")
-            realized_today = float(raw_realized)
+            realized_today = _finance_float(getattr(p, "realized_day_gain", None), nullable=True)
             if realized_date is not None and realized_date != today:
                 realized_today = 0.0
             if quantity == 0 and realized_date != today:
@@ -1141,6 +1643,1002 @@ class TastytradeBroker(BaseBrokerAPI):
         log.info(f"Positions retrieved: {len(result)} items")
         return result
 
+    async def get_realized_gross(self, trade_date: str, *, trader_id=None, trader_since=None,
+                                 legacy_exclusive=False) -> dict:
+        unavailable = {"by_symbol": {}, "complete": False, "scope_complete": False}
+        if self._trade_activity or self._realized_gross_lock.locked():
+            return unavailable | {"status": "pending"}
+        async with self._realized_gross_lock:
+            try:
+                return await self._get_realized_gross(datetime.date.fromisoformat(trade_date), trader_id=trader_id,
+                                                      trader_since=trader_since, legacy_exclusive=legacy_exclusive)
+            except FinanceCollectionSkipped as exc:
+                return unavailable | {"status": "pending"} if exc.code == "FINANCE_BUSY" else unavailable
+            except TimeoutError:
+                return unavailable
+
+    async def _get_realized_gross(self, day: datetime.date, *, trader_id=None, trader_since=None,
+                                  legacy_exclusive=False) -> dict:
+        session, account = self._ensure_session()
+        account_number = str(getattr(account, "account_number", "") or "")
+        unavailable = {"by_symbol": {}, "complete": False, "scope_complete": False}
+        if not account_number:
+            return unavailable
+        deadline = time.monotonic() + REALIZED_GROSS_TIMEOUT_SECONDS
+        reads = _GrossReadSession(session)
+
+        def ensure_idle() -> None:
+            expiration = getattr(session, "session_expiration", None)
+            if self._trade_activity or self._finance_lock.locked():
+                raise FinanceCollectionSkipped("FINANCE_BUSY", "Trading has priority over a gross read")
+            if (
+                not self._connected or self._session is not session or self._account is not account
+                or self._gross_scope != scope or self._gross_watch_scope != (id(session), id(account), day)
+                or (isinstance(expiration, (int, float)) and expiration <= time.time() + 60)
+            ):
+                raise FinanceCollectionSkipped("GROSS_UNAVAILABLE", "Tastytrade gross read unavailable")
+
+        scope = (id(session), id(account), account_number, day, trader_id, trader_since, legacy_exclusive)
+        self._select_gross_watch(day)
+        if self._gross_scope != scope:
+            self._gross_scope, self._gross_scan = scope, None
+            self._gross_prior = None
+            self._gross_personal_prior.clear()
+            self._gross_details.clear()
+            self._gross_attempts.clear()
+            self._gross_used.clear()
+            self._gross_confirmed_sales.clear()
+            self._gross_observed_sales.clear()
+            self._gross_observed_full = False
+        now = time.monotonic()
+        if self._gross_prior is not None and now - self._gross_prior[2] >= REALIZED_GROSS_CACHE_SECONDS:
+            self._gross_prior = None
+        for tx_id in list(self._gross_details):
+            if now - self._gross_used.get(tx_id, float('-inf')) >= REALIZED_GROSS_CACHE_SECONDS:
+                self._gross_details.pop(tx_id, None)
+                self._gross_used.pop(tx_id, None)
+        # Abandon an interrupted scan only after inactivity, not every read budget.
+        if self._gross_scan is None or now - self._gross_scan[3] > 300:
+            self._gross_scan = (_GrossPages(), _GrossPages(), _GrossPages(), now)
+        trade_pages, order_pages, live_pages, _ = self._gross_scan
+        self._gross_scan = (trade_pages, order_pages, live_pages, now)
+        resumed = {page for page in (trade_pages, order_pages, live_pages) if page.offset}
+        ny = ZoneInfo("America/New_York")
+        start = datetime.datetime.combine(day, datetime.time.min, ny).astimezone(datetime.timezone.utc)
+        end = datetime.datetime.combine(day + datetime.timedelta(days=1), datetime.time.min, ny).astimezone(datetime.timezone.utc)
+        inception = start
+        has_opening = False
+        if trader_id is not None:
+            bounds = [stamp for stamp in (trader_since, getattr(account, 'opened_at', None))
+                      if isinstance(stamp, datetime.datetime) and stamp.utcoffset() is not None]
+            has_opening = bool(bounds)
+            if bounds:
+                inception = max(bounds)
+                if inception >= end:
+                    return unavailable
+
+        async def load_trades(offset):
+            return await account.get_history(reads, per_page=REALIZED_GROSS_PAGE_SIZE, page_offset=offset,
+                                             sort="Asc", start_at=start, end_at=end)
+
+        async def load_orders(offset):
+            return await account.get_order_history(reads, per_page=REALIZED_GROSS_ORDER_PAGE_SIZE, page_offset=offset,
+                                                   sort="Asc", start_at=start, end_at=end)
+
+        async def load_live(offset):
+            return await reads.live_order_page(account, offset)
+
+        if trader_id is not None:
+            return await self._personal_gross(account, reads, trader_id, legacy_exclusive, has_opening,
+                                              inception, start, end, ensure_idle, deadline, (
+                (trade_pages, load_trades, REALIZED_GROSS_PAGE_SIZE),
+                (order_pages, load_orders, REALIZED_GROSS_ORDER_PAGE_SIZE),
+                (live_pages, load_live, REALIZED_GROSS_LIVE_PAGE_SIZE),
+            ))
+
+        def sale_signatures(rows, reversed_ids=()):
+            signatures: dict[str, dict[int, tuple]] = {}
+            for sale in rows:
+                tx_id = getattr(sale, 'id', None)
+                symbol = getattr(sale, 'symbol', None)
+                if (type(tx_id) is int and tx_id > 0 and tx_id not in reversed_ids and symbol
+                        and getattr(sale, 'account_number', None) == account_number
+                        and not getattr(sale, 'reverses_id', None) and _equity_trade(sale)
+                        and _enum_text(getattr(sale, 'action', None)).lower() in {'sell', 'sell to close'}
+                        and _on_et_day(getattr(sale, 'executed_at', None), day) is True):
+                    signatures.setdefault(symbol, {})[tx_id] = _gross_signature(sale, lots=False)
+            return signatures
+
+        def remember_sales(signatures):
+            new_sales = {symbol: facts.keys() - self._gross_observed_sales.get(symbol, set())
+                         for symbol, facts in signatures.items()}
+            if sum(map(len, self._gross_observed_sales.values())) + sum(map(len, new_sales.values())) > REALIZED_GROSS_MAX_ROWS:
+                self._gross_observed_full = True
+                return
+            for symbol, ids in new_sales.items():
+                if ids:
+                    self._gross_observed_sales.setdefault(symbol, set()).update(ids)
+
+        def pending_result(symbols, reason='pending'):
+            if symbols:
+                return unavailable | {'by_symbol': dict.fromkeys(symbols), 'status': reason,
+                                      'by_symbol_status': dict.fromkeys(symbols, 'conflict')}
+            return unavailable | {'status': reason}
+
+        # A valid partial page already proves a new sale, even when a later
+        # page fails or its pagination metadata forces the cursor to rewind.
+        read_trades = []
+        if not await trade_pages.read(load_trades, ensure_idle, deadline, page_size=REALIZED_GROSS_PAGE_SIZE,
+                                      on_page=read_trades.extend):
+            signatures = sale_signatures(read_trades)
+            remember_sales(signatures)
+            changed = {symbol for symbol, facts in signatures.items()
+                       if any(self._gross_confirmed_sales.get(symbol, {}).get(tx_id) != signature
+                              for tx_id, signature in facts.items())}
+            return pending_result(changed)
+        if any(getattr(tx, 'account_number', None) != account_number for tx in trade_pages.rows):
+            self._gross_scan = None
+            return unavailable
+        by_id: dict[int, Any] = {}
+        conflicts: set[int] = set()
+        by_symbol: dict[str, Decimal | None] = {}
+        scope_complete = not self._gross_watch_full
+        statuses: dict[str, str] = {}
+        for transaction in trade_pages.rows:
+            tx_id = getattr(transaction, 'id', None)
+            if not isinstance(tx_id, int) or tx_id <= 0:
+                if _equity_trade(transaction) and _on_et_day(getattr(transaction, 'executed_at', None), day) is not False:
+                    symbol = getattr(transaction, 'symbol', None)
+                    if not symbol:
+                        return unavailable
+                    by_symbol[symbol] = None
+                    statuses[symbol] = 'conflict'
+                continue
+            previous = by_id.get(tx_id)
+            if previous is not None and _gross_signature(previous) != _gross_signature(transaction):
+                # A missing lot list may be enriched; two contradictory lot lists cannot.
+                same_fill = _gross_signature(previous, lots=False) == _gross_signature(transaction, lots=False)
+                if same_fill and (not getattr(previous, 'lots', None) or not getattr(transaction, 'lots', None)):
+                    if getattr(previous, 'lots', None):
+                        transaction = previous
+                else:
+                    conflicts.add(tx_id)
+                    for entry in (previous, transaction):
+                        if _equity_trade(entry) and getattr(entry, 'symbol', None):
+                            by_symbol[entry.symbol] = None
+                            statuses[entry.symbol] = 'conflict'
+            by_id[tx_id] = transaction
+        reversed_ids = {target for tx_id, transaction in by_id.items()
+                        if tx_id not in conflicts and _equity_trade(transaction)
+                        and type(target := getattr(transaction, 'reverses_id', None)) is int
+                        and target > 0 and target != tx_id}
+        for tx_id in reversed_ids:
+            self._gross_details.pop(tx_id, None)
+
+        # Even if the next order/cost read stalls, a new or corrected sell
+        # on the transaction list invalidates the last published profit.
+        sale_facts = sale_signatures(by_id.values(), reversed_ids)
+        changed_sales = {symbol for symbol in self._gross_confirmed_sales.keys() | sale_facts.keys()
+                         if self._gross_confirmed_sales.get(symbol) != sale_facts.get(symbol)}
+
+        # Keep observed sales even if their cost has never been available.
+        # An omitted transaction and an omitted order fill cannot prove a cancellation.
+        for symbol, observed in self._gross_observed_sales.items():
+            removed = observed - sale_facts.get(symbol, {}).keys()
+            if not removed:
+                continue
+            resolved = set()
+            for tx_id in removed:
+                moved = by_id.get(tx_id)
+                if tx_id in reversed_ids or (
+                    tx_id not in conflicts and _equity_trade(moved)
+                    and getattr(moved, 'symbol', None) == symbol
+                    and _enum_text(getattr(moved, 'action', None)).lower() in {'sell', 'sell to close'}
+                    and _on_et_day(getattr(moved, 'executed_at', None), day) is False
+                ):
+                    resolved.add(tx_id)
+            # Keep resolved evidence until the full order check confirms the zero
+            # or revised amount. A query failure must not erase the prior sale.
+            if resolved != removed:
+                by_symbol[symbol] = None
+                statuses[symbol] = 'conflict'
+            elif symbol not in sale_facts:
+                by_symbol.setdefault(symbol, Decimal(0))
+
+        remember_sales(sale_facts)
+        if self._gross_observed_full:
+            self._gross_scan = None
+            return unavailable | {'status': 'conflict'}
+
+        def orders_pending(reason: str = 'pending') -> dict:
+            ensure_idle()
+            return pending_result(changed_sales | statuses.keys(), reason)
+
+        # The official order search requires a start and permits <=200 per page.
+        # Earlier GTC orders are also resolved by the day's transaction order IDs.
+        try:
+            for pages, loader, size in (
+                (order_pages, load_orders, REALIZED_GROSS_ORDER_PAGE_SIZE),
+                (live_pages, load_live, REALIZED_GROSS_LIVE_PAGE_SIZE),
+            ):
+                if not await pages.read(loader, ensure_idle, deadline, page_size=size):
+                    return orders_pending()
+            for pages, loader, size in (
+                (trade_pages, load_trades, REALIZED_GROSS_PAGE_SIZE),
+                (order_pages, load_orders, REALIZED_GROSS_ORDER_PAGE_SIZE),
+                (live_pages, load_live, REALIZED_GROSS_LIVE_PAGE_SIZE),
+            ):
+                if (pages in resumed or pages.offset > 1) and not await pages.verify_head(
+                    loader, ensure_idle, deadline, page_size=size,
+                ):
+                    return orders_pending()
+        except FinanceCollectionSkipped:
+            raise
+        except Exception as exc:
+            log.debug('TT gross order list unavailable: %s', type(exc).__name__)
+            return orders_pending('unavailable')
+        ensure_idle()
+        self._gross_scan = None
+        live_orders = live_pages.rows
+        for order in live_orders:
+            if getattr(order, 'account_number', None) == account_number:
+                self._watch_gross_order(order, day)
+        watched = self._gross_watched_orders.copy()
+        attempted: set[int] = set()
+
+        async def details(ids, *, orders: bool = False, versions: dict | None = None) -> None:
+            wanted_ids = ({('order', key) for key in ids} if orders else set(ids) - conflicts - reversed_ids)
+            now = time.monotonic()
+            for key in wanted_ids:
+                self._gross_used[key] = now
+                entry = self._gross_details.get(key)
+                if versions and entry and entry[2] != versions.get(key):
+                    self._gross_details.pop(key)
+            pending = {key for key in wanted_ids - attempted if self._gross_details.get(key, (0, None))[0] <= now}
+            # Never let repeatedly failing early lots starve later lots.
+            # Used historical facts stay available while a bounded refresh
+            # revalidates them. TTL must not erase progress halfway through a large read.
+            remaining_calls = REALIZED_GROSS_MAX_COST_LOOKUPS
+            if orders:
+                order_budget = min(8, max(1, REALIZED_GROSS_MAX_COST_LOOKUPS // 3))
+                remaining_calls = order_budget - sum(isinstance(key, tuple) for key in attempted)
+            for tx_id in sorted(pending, key=lambda key: (
+                    self._gross_details.get(key, (0, None))[1] is not None,
+                    self._gross_attempts.get(key, float('-inf')))):
+                if len(attempted) >= REALIZED_GROSS_MAX_COST_LOOKUPS or remaining_calls <= 0:
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                ensure_idle()
+                attempted.add(tx_id)
+                remaining_calls -= 1
+                self._gross_attempts[tx_id] = time.monotonic()
+                self._gross_attempts.move_to_end(tx_id)
+                detail = None
+                try:
+                    lookup_id = tx_id[1] if orders else tx_id
+                    read = account.get_order(session, lookup_id) if orders else account.get_transaction(reads, lookup_id)
+                    candidate = await asyncio.wait_for(read, min(REALIZED_GROSS_DETAIL_TIMEOUT, remaining))
+                    ensure_idle()
+                    if getattr(candidate, 'id', None) == lookup_id and getattr(candidate, 'account_number', None) == account_number:
+                        detail = candidate
+                except FinanceCollectionSkipped:
+                    raise
+                except Exception as exc:  # noqa: BLE001 -- Isolate third-party detail failures per symbol.
+                    log.debug('TT gross transaction detail unavailable: %s', type(exc).__name__)
+                ttl = REALIZED_GROSS_CACHE_SECONDS if detail is not None else 15
+                version = versions.get(tx_id) if versions else None
+                self._gross_details[tx_id] = (time.monotonic() + ttl, detail, version)
+                self._gross_details.move_to_end(tx_id)
+                while len(self._gross_details) > REALIZED_GROSS_CACHE_SIZE:
+                    expired, _ = self._gross_details.popitem(last=False)
+                    self._gross_used.pop(expired, None)
+                while len(self._gross_attempts) > REALIZED_GROSS_CACHE_SIZE:
+                    self._gross_attempts.popitem(last=False)
+            # References not yet fetched must not grow a second unbounded cache.
+            self._gross_used = {key: used for key, used in self._gross_used.items() if key in self._gross_details}
+
+        order_fills: dict[tuple[int, str], set[tuple[Decimal, Decimal | None]]] = {}
+        newer_orders = set()
+        terminal_orders = {}
+        buy_order_keys: set[tuple[int, str]] = set()
+        listed_orders = order_pages.rows + live_orders
+        listed_ids = {getattr(order, 'id', None) for order in listed_orders}
+        missing_ids = {getattr(tx, 'order_id', None) for tx in by_id.values()
+                       if _equity_trade(tx) and _on_et_day(getattr(tx, 'executed_at', None), day) is True
+                       and _enum_text(getattr(tx, 'action', None)).lower() in {'sell', 'sell to close'}}
+        missing_ids.update(key[0] for key in watched)
+        missing_ids = {key for key in missing_ids - listed_ids if isinstance(key, int) and key > 0}
+        order_versions = {('order', key[0]): fact for key, fact in watched.items() if key[0] in missing_ids}
+        await details(missing_ids, orders=True, versions=order_versions)
+        for key in missing_ids:
+            order = self._gross_details.get(('order', key), (0, None))[1]
+            if order is not None:
+                listed_orders.append(order)
+        for order in listed_orders:
+            if getattr(order, 'account_number', None) != account_number:
+                return unavailable
+            updated = getattr(order, 'updated_at', None)
+            status = _enum_text(getattr(order, 'status', None)).lower()
+            terminal_today = status in _CLOSED_ORDER_STATES and _on_et_day(updated, day) is True
+            for leg in order.legs:
+                if _enum_text(leg.instrument_type).lower() != 'equity':
+                    continue
+                side = _enum_text(leg.action).lower()
+                key = (order.id, leg.symbol)
+                if side in {'buy', 'buy to open'}:
+                    buy_order_keys.add(key)
+                    continue
+                if side not in {'sell', 'sell to close'}:
+                    continue
+                readings = order_fills.setdefault(key, set())
+                hint = watched.get(key)
+                filled, value = _stock_fill_totals(leg, day)
+                if hint and isinstance(updated, datetime.datetime) and updated.utcoffset() is not None:
+                    if filled is not None and hint[0] is not None and updated > hint[0]:
+                        newer_orders.add(key)
+                    if hint[4] and status in _CLOSED_ORDER_STATES and (hint[0] is None or updated >= hint[0]):
+                        terminal_orders[key] = updated
+                # A previously live order has disappeared from both listings.
+                # Its point lookup can still lag both the terminal event and the ledger.
+                if hint and key[0] in missing_ids and not filled and status not in _CLOSED_ORDER_STATES:
+                    by_symbol[leg.symbol] = None
+                    statuses.setdefault(leg.symbol, 'pending')
+                fills = getattr(leg, 'fills', None)
+                if terminal_today and status == 'filled' and not filled and not fills:
+                    by_symbol[leg.symbol] = None
+                    statuses[leg.symbol] = 'conflict'
+                elif filled is not None:
+                    readings.add((filled, value))
+                    if terminal_today and filled == 0 and fills:
+                        by_symbol.setdefault(leg.symbol, Decimal(0))
+                elif fills:
+                    by_symbol[leg.symbol] = None
+                    statuses[leg.symbol] = 'conflict'
+        for key, (_, qty, value, needs_dated_fill, _) in watched.items():
+            readings = order_fills.get(key)
+            if readings is None or (needs_dated_fill and qty is None and key not in newer_orders
+                                    and not any(q for q, _ in readings)):
+                by_symbol[key[1]] = None
+                statuses.setdefault(key[1], 'conflict' if qty or needs_dated_fill else 'pending')
+            elif qty and key not in newer_orders:
+                readings.add((qty, value))
+        sales = {}
+        for tx_id, sale in by_id.items():
+            if tx_id in reversed_ids or getattr(sale, 'reverses_id', None) or not _equity_trade(sale):
+                continue
+            side = _enum_text(getattr(sale, 'action', None)).lower()
+            on_day = _on_et_day(getattr(sale, 'executed_at', None), day)
+            if on_day is False:
+                continue
+            symbol = str(getattr(sale, 'symbol', '') or '')
+            key = (getattr(sale, 'order_id', None), symbol)
+            if side in {'buy', 'buy to open'} and key in buy_order_keys and on_day is True:
+                by_symbol.setdefault(symbol, Decimal(0))
+            if side not in {'sell', 'sell to close'}:
+                continue
+            if not symbol:
+                return unavailable
+            if key not in order_fills or on_day is None or tx_id in conflicts:
+                by_symbol[symbol] = None
+                if on_day is None or tx_id in conflicts:
+                    statuses[symbol] = 'conflict'
+                else:
+                    statuses.setdefault(symbol, 'pending')
+                continue
+            sales[tx_id] = sale
+
+        def cached(key):
+            return self._gross_details.get(key, (0, None))[1]
+
+        async def sale_details(ids):
+            versions = {key: _gross_signature(by_id[key]) for key in ids}
+            await details(versions, versions=versions)
+            for key in ids:
+                detail = cached(key)
+                if detail is None:
+                    continue
+                listed = by_id[key]
+                if (_gross_signature(detail, lots=False) != _gross_signature(listed, lots=False)
+                        or (getattr(listed, 'lots', None) and getattr(detail, 'lots', None)
+                            and _lot_allocation(listed) != _lot_allocation(detail))):
+                    by_symbol[listed.symbol] = None
+                    statuses[listed.symbol] = 'conflict'
+                else:
+                    sales[key] = detail
+
+        valid_ids = by_id.keys() - conflicts - reversed_ids
+        buys = {key: by_id[key] for key in valid_ids}
+
+        async def buy_details(items, *, review_listed=False):
+            prices: dict[int, set] = {}
+            for sale in items:
+                for lot in getattr(sale, 'lots', None) or ():
+                    key = getattr(lot, 'transaction_id', None)
+                    if isinstance(key, int) and key > 0 and (review_listed or key not in by_id):
+                        prices.setdefault(key, set()).add(_positive_decimal(getattr(lot, 'price', None)))
+            versions = {key: frozenset(values) for key, values in prices.items()}
+            await details(versions, versions=versions)
+            for key in prices.keys() - by_id.keys() - reversed_ids:
+                if cached(key) is not None:
+                    buys[key] = cached(key)
+                else:
+                    buys.pop(key, None)
+
+        await sale_details([key for key, sale in sales.items() if not getattr(sale, 'lots', None)])
+        await buy_details(sales.values())
+        suspect = {key for key, sale in sales.items()
+                   if getattr(sale, 'lots', None) and _realized_sell_gross(sale, buys, {}) is None
+                   and all(lot.transaction_id in buys or lot.transaction_id in self._gross_details
+                           for lot in sale.lots)}
+        # Full transaction detail may already have corrected the list's stale lots.
+        # Read both sides even when the original buy was present on the list.
+        if suspect:
+            await sale_details(suspect)
+            await buy_details([sales[key] for key in suspect], review_listed=True)
+
+        opened = getattr(account, 'opened_at', None)
+        if not isinstance(opened, datetime.datetime) or opened.utcoffset() is None or opened >= end:
+            opened = None
+        no_lots = {sale.symbol for sale in sales.values() if not getattr(sale, 'lots', None)}
+        since = [opened] if no_lots and opened is not None else []
+        for tx_id in suspect:
+            for lot in getattr(sales[tx_id], 'lots', None) or ():
+                bought = getattr(buys.get(lot.transaction_id), 'executed_at', None)
+                if (isinstance(bought, datetime.datetime) and bought.utcoffset() is not None
+                        and bought < start):
+                    since.append(bought)
+        prior_rows = None
+        if since:
+            earliest = min(since)
+            if earliest >= start:
+                prior_rows = []
+            else:
+                if self._gross_prior is None or self._gross_prior[0] != earliest:
+                    self._gross_prior = (earliest, _GrossPages(), time.monotonic())
+                _, pages, _ = self._gross_prior
+                reuse_complete = pages.complete
+                if not reuse_complete:
+                    self._gross_prior = (earliest, pages, time.monotonic())
+
+                async def load_prior(offset):
+                    return await account.get_history(reads, per_page=REALIZED_GROSS_PAGE_SIZE,
+                                                     page_offset=offset, sort='Asc', start_at=earliest, end_at=start)
+
+                try:
+                    if (await pages.read(load_prior, ensure_idle, deadline, page_size=REALIZED_GROSS_PAGE_SIZE)
+                            and await pages.verify_head(load_prior, ensure_idle, deadline, page_size=REALIZED_GROSS_PAGE_SIZE)):
+                        if all(getattr(tx, 'account_number', None) == account_number
+                               and isinstance(stamp := getattr(tx, 'executed_at', None), datetime.datetime)
+                               and stamp.utcoffset() is not None and earliest <= stamp <= start
+                               for tx in pages.rows):
+                            prior_rows = pages.rows
+                        # At expiry the entire range is reread, including changes
+                        # beyond the first page. Reusing a completed scan never
+                        # extends its lifetime. Unversioned replies are not cached.
+                        if prior_rows is None or pages._head is None:
+                            self._gross_prior = None
+                        elif not reuse_complete:
+                            self._gross_prior = (earliest, pages, time.monotonic())
+                except FinanceCollectionSkipped as exc:
+                    if exc.code != 'GROSS_CAPACITY':
+                        raise
+                    self._gross_prior = None
+                except Exception as exc:
+                    log.debug('TT gross historical activity unavailable: %s', type(exc).__name__)
+
+        prior_by_id = {tx.id: tx for tx in prior_rows or () if type(getattr(tx, 'id', None)) is int}
+        prior_reversals = {getattr(tx, 'reverses_id', None) for tx in prior_rows or ()}
+        orders_by_id = {order.id: order for order in listed_orders} if suspect else {}
+        missing_buy_orders = {buy.order_id for key in suspect for lot in getattr(sales[key], 'lots', None) or ()
+                              if (buy := buys.get(lot.transaction_id)) is not None
+                              and (_on_et_day(buy.executed_at, day) is True or buy.id in prior_by_id)
+                              and isinstance(buy.order_id, int) and buy.order_id not in orders_by_id}
+        if missing_buy_orders:
+            await details(missing_buy_orders, orders=True)
+            orders_by_id.update((key, cached(('order', key))) for key in missing_buy_orders)
+        movements = {symbol for symbol, _ in _stock_movements(trade_pages.rows)} if suspect else set()
+        prior_movements = {symbol for symbol, _ in _stock_movements(prior_rows or ())}
+        initial_unknown = {symbol for symbol, amount in by_symbol.items() if amount is None}
+        consumed: dict[int, Decimal] = {}
+        transaction_qty: dict[tuple[int, str], Decimal] = {}
+        transaction_value: dict[tuple[int, str], Decimal] = {}
+        for tx_id, sale in sales.items():
+            symbol = sale.symbol
+            key = (sale.order_id, symbol)
+            transaction_qty[key] = transaction_qty.get(key, Decimal(0)) + (_positive_decimal(sale.quantity) or Decimal(0))
+            fill = _transaction_fill(sale)
+            if fill is not None:
+                transaction_value[key] = transaction_value.get(key, Decimal(0)) + fill[0] * fill[1]
+            verified = set()
+            if tx_id in suspect:
+                detail = cached(tx_id)
+                lots = getattr(sale, 'lots', None) or ()
+                # The meaning of lot.price can differ from the execution price.
+                # A match can instead be proved by BOTH orders' actual
+                # executions, the original buy detail, and the broker's lot link.
+                if (detail is sale and None not in movements and symbol not in movements
+                        and not getattr(sale, 'cost_basis_reconciliation_date', None)
+                        and _order_confirms_execution(orders_by_id.get(sale.order_id), sale)):
+                    for lot in lots:
+                        buy_id = getattr(lot, 'transaction_id', None)
+                        buy = buys.get(buy_id)
+                        source = cached(buy_id)
+                        listed_buy = prior_by_id.get(buy_id)
+                        original_confirmed = buy is not None and (
+                            (buy_id in valid_ids and _on_et_day(buy.executed_at, day) is True)
+                            or (listed_buy is not None and buy_id not in prior_reversals
+                                and buy_id not in reversed_ids and None not in prior_movements
+                                and symbol not in prior_movements and _gross_signature(listed_buy) == _gross_signature(buy))
+                        )
+                        if (original_confirmed and source is not None
+                                and not getattr(buy, 'cost_basis_reconciliation_date', None)
+                                and getattr(lot, 'executed_at', None) == buy.executed_at
+                                and _order_confirms_execution(orders_by_id.get(buy.order_id), buy)):
+                            verified.add(str(lot.id))
+                # A disagreement in the original execution itself cannot be resolved
+                # by picking the price from the list or ignoring the detail.
+                if any(lot.transaction_id in valid_ids and cached(lot.transaction_id) is not None
+                       and _gross_signature(by_id[lot.transaction_id], lots=False)
+                       != _gross_signature(cached(lot.transaction_id), lots=False) for lot in lots):
+                    by_symbol[symbol] = None
+                    statuses[symbol] = 'conflict'
+                    initial_unknown.add(symbol)
+                    continue
+            gross = _realized_sell_gross(sale, buys, consumed, frozenset(verified))
+            if gross is None:
+                lots = getattr(sale, 'lots', None) or ()
+                if lots:
+                    initial_unknown.add(symbol)
+                if lots and all(lot.transaction_id in buys for lot in lots):
+                    statuses[symbol] = 'conflict'
+                else:
+                    statuses.setdefault(symbol, 'pending')
+            current = by_symbol.get(symbol, Decimal(0))
+            by_symbol[symbol] = current + gross if current is not None and gross is not None else None
+        if prior_rows is not None and opened is not None and no_lots - initial_unknown:
+            recovered = {}
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                ensure_idle()
+                try:
+                    positions = await asyncio.wait_for(account.get_positions(session),
+                                                       min(remaining, REALIZED_GROSS_DETAIL_TIMEOUT))
+                except Exception as exc:
+                    log.debug('TT gross ending inventory unavailable: %s', type(exc).__name__)
+                else:
+                    ensure_idle()
+                    today_rows = [tx for tx in trade_pages.rows if _on_et_day(getattr(tx, 'executed_at', None), day) is not False]
+                    recovered = _profit_from_opening_history(prior_rows + today_rows, no_lots - initial_unknown,
+                                                             start, opened, positions, account_number)
+            for symbol, amount in recovered.items():
+                by_symbol[symbol] = amount
+                statuses.pop(symbol, None)
+        cancelled_qty: dict[tuple[int, str], Decimal] = {}
+        cancelled_value: dict[tuple[int, str], Decimal] = {}
+        for tx_id in reversed_ids - conflicts:
+            original = by_id.get(tx_id)
+            if (original is None or not _equity_trade(original)
+                    or _on_et_day(getattr(original, 'executed_at', None), day) is not True
+                    or _enum_text(getattr(original, 'action', None)).lower() not in {'sell', 'sell to close'}):
+                continue
+            fill = _transaction_fill(original)
+            if fill is not None:
+                key = (original.order_id, original.symbol)
+                cancelled_qty[key] = cancelled_qty.get(key, Decimal(0)) + fill[0]
+                cancelled_value[key] = cancelled_value.get(key, Decimal(0)) + fill[0] * fill[1]
+        for key, readings in order_fills.items():
+            effective = transaction_qty.get(key, Decimal(0))
+            cancelled = cancelled_qty.get(key, Decimal(0))
+            expected = {(effective, transaction_value.get(key, Decimal(0)))}
+            if cancelled:
+                reversed_value = cancelled_value[key]
+                expected.add((effective + cancelled, transaction_value.get(key, Decimal(0)) + reversed_value))
+                if effective <= cancelled:
+                    expected.add((cancelled, reversed_value))
+            for filled, value in readings:
+                # An order snapshot may still show the explicitly reversed fills
+                # (alone or together with their replacement) until it updates.
+                if not any(filled == qty and (value is None or abs(value - proceeds) <= Decimal("0.005"))
+                           for qty, proceeds in expected):
+                    by_symbol[key[1]] = None
+                    statuses[key[1]] = 'conflict'
+                elif cancelled or (key in watched and effective == 0 and filled == 0):
+                    by_symbol.setdefault(key[1], Decimal(0))
+        # Events arriving during a detail fetch invalidate only that order's symbol.
+        for key, fact in self._gross_watched_orders.items():
+            if watched.get(key) != fact:
+                by_symbol[key[1]] = None
+                statuses.setdefault(key[1], 'conflict' if fact[1] or fact[3] else 'pending')
+            elif key in terminal_orders:
+                self._gross_watched_orders[key] = (terminal_orders[key], *fact[1:4], False)
+        scope_complete = scope_complete and not self._gross_watch_full and not self._gross_observed_full
+        ensure_idle()
+        for symbol in changed_sales:
+            if by_symbol.get(symbol) is None and (symbol in by_symbol or not scope_complete):
+                by_symbol[symbol] = None
+                statuses[symbol] = 'conflict'
+        for symbol in self._gross_confirmed_sales.keys() | by_symbol.keys():
+            if (symbol in by_symbol and by_symbol[symbol] is not None) or (scope_complete and symbol not in by_symbol):
+                if symbol in sale_facts:
+                    self._gross_confirmed_sales[symbol] = sale_facts[symbol]
+                    self._gross_observed_sales[symbol] = set(sale_facts[symbol])
+                else:
+                    self._gross_confirmed_sales.pop(symbol, None)
+                    self._gross_observed_sales.pop(symbol, None)
+        return {
+            'by_symbol': {symbol: str(gross) if gross is not None else None for symbol, gross in by_symbol.items()},
+            'scope_complete': scope_complete,
+            'complete': scope_complete and all(gross is not None for gross in by_symbol.values()),
+            **({'by_symbol_status': statuses} if statuses else {}),
+        }
+
+    async def _personal_prior_for_symbol(self, account, reads, symbol, inception, midnight, ensure_idle, deadline):
+        """Read only this equity's pre-today records, resuming bounded pagination across queries."""
+        now = time.monotonic()
+        state = self._gross_personal_prior.get(symbol)
+        if state is None or now - state[2] >= REALIZED_GROSS_CACHE_SECONDS:
+            state = (_GrossPages(), _GrossPages(), now)
+            self._gross_personal_prior[symbol] = state
+        trades, orders, stamp = state
+        if trades.complete and orders.complete:
+            return trades.rows, orders.rows
+        self._gross_personal_prior.move_to_end(symbol)
+        while (len(self._gross_personal_prior) > 128 or
+               sum(len(t.rows) + len(o.rows) for t, o, _ in self._gross_personal_prior.values()) > REALIZED_GROSS_MAX_ROWS):
+            key, _ = self._gross_personal_prior.popitem(last=False)
+            if key == symbol:
+                return None
+        async def prior_trades(offset):
+            return await account.get_history(reads, sort="Asc", start_at=inception, end_at=midnight, symbol=symbol,
+                                             page_offset=offset, per_page=REALIZED_GROSS_PAGE_SIZE)
+
+        async def prior_orders(offset):
+            return await account.get_order_history(reads, sort="Asc", start_at=inception, end_at=midnight,
+                                                   underlying_symbol=symbol, page_offset=offset,
+                                                   per_page=REALIZED_GROSS_ORDER_PAGE_SIZE)
+
+        try:
+            for pages, loader, size in ((trades, prior_trades, REALIZED_GROSS_PAGE_SIZE),
+                                        (orders, prior_orders, REALIZED_GROSS_ORDER_PAGE_SIZE)):
+                if not await pages.read(loader, ensure_idle, deadline, page_size=size):
+                    # Keep active scans through multiple bounded reads. Recheck completed data after a fixed TTL.
+                    self._gross_personal_prior[symbol] = (trades, orders, now)
+                    return None
+                if pages.offset > 1 and not await pages.verify_head(loader, ensure_idle, deadline, page_size=size):
+                    return None
+        except FinanceCollectionSkipped:
+            raise
+        except Exception as exc:
+            log.debug("TT personal cost history unavailable: %s", type(exc).__name__)
+            return None
+        self._gross_personal_prior[symbol] = (trades, orders, now)
+        return trades.rows, orders.rows
+
+    async def _personal_gross(self, account, reads, trader_id, legacy_exclusive, has_opening,
+                              inception, midnight, end, ensure_idle, deadline, scans):
+        """Join broker executions to order owners before computing a trader's inventory."""
+        unavailable = {"by_symbol": {}, "complete": False, "scope_complete": False, "status": "pending"}
+        account_number = account.account_number
+        day = midnight.astimezone(ZoneInfo("America/New_York")).date()
+        try:
+            for pages, loader, size in scans:
+                if not await pages.read(loader, ensure_idle, deadline, page_size=size):
+                    return unavailable
+            for pages, loader, size in scans:
+                if pages.offset > 1 and not await pages.verify_head(loader, ensure_idle, deadline, page_size=size):
+                    return unavailable
+        except FinanceCollectionSkipped:
+            raise
+        except Exception as exc:
+            log.debug("TT personal execution history unavailable: %s", type(exc).__name__)
+            return unavailable
+        ensure_idle()
+        self._gross_scan = None
+        trade_pages, order_pages, live_pages = (entry[0] for entry in scans)
+        orders = {}
+        for order in order_pages.rows + live_pages.rows:
+            if getattr(order, "account_number", None) != account_number:
+                return unavailable
+            previous = orders.get(order.id)
+            if previous is not None and getattr(previous, "external_identifier", None) != getattr(order, "external_identifier", None):
+                return unavailable
+            orders[order.id] = order
+        # Recover opening inventory per sold stock. Accounts with only buys need no historical scan.
+        prior_incomplete = set()
+        day_trades = list(trade_pages.rows)
+        all_trades = day_trades.copy()
+        if has_opening and inception < midnight:
+            required_symbols = set()
+            for tx in day_trades:
+                if (not _equity_trade(tx) or _enum_text(getattr(tx, "action", "")).lower() not in {"sell", "sell to close"}
+                        or not getattr(tx, "symbol", None) or getattr(tx, "reverses_id", None)):
+                    continue
+                order = orders.get(getattr(tx, "order_id", None))
+                owner = _order_trader(order, account_number, getattr(tx, "executed_at", None))
+                if order is None or owner == trader_id or (legacy_exclusive and owner is None):
+                    required_symbols.add(tx.symbol)
+            for symbol in sorted(required_symbols, key=lambda name: self._gross_personal_prior.get(name, (None, None, 0))[2]):
+                prior = await self._personal_prior_for_symbol(account, reads, symbol, inception, midnight, ensure_idle, deadline)
+                if prior is None:
+                    prior_incomplete.add(symbol)
+                    continue
+                prior_trades, prior_orders = prior
+                for tx in prior_trades:
+                    stamp = getattr(tx, "executed_at", None)
+                    if not isinstance(stamp, datetime.datetime) or stamp.utcoffset() is None:
+                        prior_incomplete.add(symbol)
+                    elif inception <= stamp < midnight:
+                        all_trades.append(tx)
+                for order in prior_orders:
+                    if getattr(order, "account_number", None) != account_number:
+                        return unavailable
+                    previous = orders.setdefault(order.id, order)
+                    if getattr(previous, "external_identifier", None) != getattr(order, "external_identifier", None):
+                        return unavailable
+        transactions = {}
+        conflicts = set()
+        reversed_ids = set()
+        adjustments = {}
+        for tx in all_trades:
+            if getattr(tx, "account_number", None) != account_number:
+                return unavailable
+            target = getattr(tx, "reverses_id", None)
+            if type(target) is int and target > 0 and target != getattr(tx, "id", None):
+                reversed_ids.add(target)
+            if not _equity_trade(tx):
+                kind = _enum_text(getattr(tx, "transaction_sub_type", None)).lower()
+                if any(word in kind for word in ("split", "merger", "symbol change", "corporate action", "spinoff", "spin-off")):
+                    name = getattr(tx, "symbol", None) or getattr(tx, "underlying_symbol", None)
+                    adjustments.setdefault(name, []).append(getattr(tx, "executed_at", None))
+                continue
+            key = getattr(tx, "id", None)
+            if type(key) is not int or key <= 0:
+                return unavailable
+            previous = transactions.setdefault(key, tx)
+            if _gross_signature(previous) != _gross_signature(tx):
+                conflicts.add(key)
+        # A vanished sale is not a bust. Recover explicit redating from the individual transaction.
+        missing_observed = set().union(*self._gross_observed_sales.values()) - transactions.keys() - reversed_ids
+        missing = sorted(missing_observed, key=lambda key: self._gross_attempts.get(("missing", key), float("-inf")))
+        for key in missing[:REALIZED_GROSS_MAX_COST_LOOKUPS]:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            ensure_idle()
+            self._gross_attempts[("missing", key)] = time.monotonic()
+            self._gross_attempts.move_to_end(("missing", key))
+            while len(self._gross_attempts) > REALIZED_GROSS_CACHE_SIZE:
+                self._gross_attempts.popitem(last=False)
+            try:
+                moved = await asyncio.wait_for(account.get_transaction(reads, key), min(REALIZED_GROSS_DETAIL_TIMEOUT, remaining))
+            except Exception:
+                continue
+            if (getattr(moved, "id", None) == key and getattr(moved, "account_number", None) == account_number
+                    and _equity_trade(moved) and _on_et_day(getattr(moved, "executed_at", None), day) is False):
+                transactions[key] = moved
+        watched = self._gross_watched_orders.copy()
+        # Earlier GTC sales may surface in the ledger before their order is listed.
+        required = {tx.order_id for tx in transactions.values() if type(getattr(tx, "order_id", None)) is int}
+        required.update(key[0] for key in watched)
+        missing = required - orders.keys()
+        now = time.monotonic()
+        pending = []
+        for order_id in missing:
+            key = ("order", order_id)
+            self._gross_used[key] = now
+            cached = self._gross_details.get(key)
+            if cached and cached[0] > now:
+                if cached[1] is not None:
+                    orders[order_id] = cached[1]
+            else:
+                pending.append(key)
+        pending.sort(key=lambda key: self._gross_attempts.get(key, float("-inf")))
+        for key in pending[:REALIZED_GROSS_MAX_COST_LOOKUPS]:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            ensure_idle()
+            order_id = key[1]
+            self._gross_attempts[key] = time.monotonic()
+            self._gross_attempts.move_to_end(key)
+            candidate = None
+            try:
+                order = await asyncio.wait_for(account.get_order(reads.session, order_id),
+                                               min(remaining, REALIZED_GROSS_DETAIL_TIMEOUT))
+                if order.id == order_id and order.account_number == account_number:
+                    candidate = orders[order_id] = order
+            except Exception as exc:
+                log.debug("TT personal order detail unavailable: %s", type(exc).__name__)
+            ensure_idle()
+            ttl = REALIZED_GROSS_CACHE_SECONDS if candidate is not None else 15
+            self._gross_details[key] = (time.monotonic() + ttl, candidate, None)
+            self._gross_details.move_to_end(key)
+            while len(self._gross_details) > REALIZED_GROSS_CACHE_SIZE:
+                expired, _ = self._gross_details.popitem(last=False)
+                self._gross_used.pop(expired, None)
+            while len(self._gross_attempts) > REALIZED_GROSS_CACHE_SIZE:
+                self._gross_attempts.popitem(last=False)
+        self._gross_used = {key: used for key, used in self._gross_used.items() if key in self._gross_details}
+
+        earliest_fills = {}
+        for tx in transactions.values():
+            stamp = getattr(tx, "executed_at", None)
+            key = getattr(tx, "order_id", None)
+            if isinstance(stamp, datetime.datetime) and stamp.utcoffset() is not None:
+                earliest_fills[key] = min(stamp, earliest_fills.get(key, stamp))
+        own_orders = set()
+        foreign_orders = set()
+        for key, order in orders.items():
+            reference = getattr(order, "external_identifier", None)
+            owner = _order_trader(order, account_number, earliest_fills.get(key))
+            if owner == trader_id or (legacy_exclusive and owner is None and not reference):
+                own_orders.add(key)
+            elif owner is not None:
+                foreign_orders.add(key)
+
+        by_symbol = {}
+        visible = set()
+        ambiguous = set()
+        unowned_activity = {}
+        own_trades = {}
+        sale_totals = {}
+        cancelled_totals = {}
+        resolved_ids = set(reversed_ids)
+        for key, tx in transactions.items():
+            if getattr(tx, "reverses_id", None):
+                continue
+            order_id = getattr(tx, "order_id", None)
+            if order_id in foreign_orders:
+                continue
+            symbol = getattr(tx, "symbol", None)
+            stamp = getattr(tx, "executed_at", None)
+            action = _enum_text(getattr(tx, "action", None)).lower()
+            if not symbol or not isinstance(stamp, datetime.datetime) or stamp.utcoffset() is None:
+                return unavailable
+            if (key not in conflicts and order_id in own_orders and action in {"sell", "sell to close"}
+                    and key in self._gross_observed_sales.get(symbol, ()) and _on_et_day(stamp, day) is False):
+                resolved_ids.add(key)
+            if key in reversed_ids:
+                if key not in conflicts and order_id in own_orders and midnight <= stamp < end:
+                    fill = _transaction_fill(tx)
+                    if fill is not None and action in {"sell", "sell to close"}:
+                        grouped = (order_id, symbol)
+                        qty, value = cancelled_totals.get(grouped, (0, 0))
+                        cancelled_totals[grouped] = qty + fill[0], value + fill[0] * fill[1]
+                continue
+            if stamp < inception or stamp >= end:
+                continue
+            if order_id not in own_orders:
+                unowned_activity[symbol] = min(unowned_activity.get(symbol, stamp), stamp)
+                if stamp >= midnight and action not in {"buy", "buy to open"}:
+                    ambiguous.add(symbol)
+                continue
+            if stamp >= midnight:
+                visible.add(symbol)
+            fill = _transaction_fill(tx)
+            if (fill is None or key in conflicts or action not in {"buy", "buy to open", "sell", "sell to close"}
+                    or getattr(tx, "cost_basis_reconciliation_date", None)):
+                ambiguous.add(symbol)
+                continue
+            own_trades.setdefault(symbol, []).append(tx)
+            if stamp >= midnight and action.startswith("sell"):
+                grouped = (order_id, symbol)
+                qty, value = sale_totals.get(grouped, (Decimal(0), Decimal(0)))
+                sale_totals[grouped] = (qty + fill[0], value + fill[0] * fill[1])
+
+        scope_complete = not self._gross_watch_full
+        invalid_orders = set()
+        for key, order in orders.items():
+            if key in foreign_orders:
+                continue
+            for leg in order.legs:
+                if (_enum_text(leg.instrument_type).lower() != "equity"
+                        or _enum_text(leg.action).lower() not in {"sell", "sell to close"}):
+                    continue
+                qty, value = _stock_fill_totals(leg, day)
+                filled_today = (_enum_text(getattr(order, "status", None)).lower() == "filled"
+                                and _on_et_day(getattr(order, "updated_at", None), day) is True)
+                if not qty and not (filled_today and not getattr(leg, "fills", None)):
+                    continue
+                if key in own_orders:
+                    visible.add(leg.symbol)
+                else:
+                    ambiguous.add(leg.symbol)
+                    continue
+                recorded_qty, recorded_value = sale_totals.get((key, leg.symbol), (0, 0))
+                cancelled, cancelled_value = cancelled_totals.get((key, leg.symbol), (0, 0))
+                expected = [(recorded_qty, recorded_value)]
+                if cancelled:
+                    expected.append((recorded_qty + cancelled, recorded_value + cancelled_value))
+                    if recorded_qty <= cancelled:
+                        expected.append((cancelled, cancelled_value))
+                if not any(qty == q and (value is None or abs(value - v) <= Decimal(".005")) for q, v in expected):
+                    invalid_orders.add(leg.symbol)
+        ensure_idle()
+        for key, fact in self._gross_watched_orders.items():
+            if key[0] in foreign_orders:
+                continue
+            qty = sale_totals.get(key, (0, 0))[0]
+            cancelled = cancelled_totals.get(key, (0, 0))[0]
+            valid_qty = {qty, qty + cancelled}
+            if qty <= cancelled:
+                valid_qty.add(cancelled)
+            if watched.get(key) != fact or (fact[1] and fact[1] not in valid_qty) or (fact[3] and not qty and not cancelled):
+                ambiguous.add(key[1])
+        for symbol in visible:
+            history = own_trades.get(symbol, [])
+            sells = [tx for tx in history if tx.executed_at >= midnight
+                     and _enum_text(tx.action).lower().startswith("sell")]
+            observed = self._gross_observed_sales.setdefault(symbol, set())
+            observed.difference_update(resolved_ids)
+            current_sales = {tx.id for tx in sells}
+            if observed - current_sales:
+                invalid_orders.add(symbol)
+            observed.update(current_sales)
+            amount = Decimal(0)
+            if sells:
+                amount = None
+                last_sale = max(tx.executed_at for tx in sells)
+                history_adjusted = False
+                for stamp in adjustments.get(symbol, []) + adjustments.get(None, []):
+                    if not isinstance(stamp, datetime.datetime) or stamp.utcoffset() is None:
+                        history_adjusted = True
+                    elif stamp <= last_sale and any(tx.executed_at <= stamp for tx in history):
+                        before = [tx for tx in history if tx.executed_at <= stamp]
+                        balance = sum((tx.quantity if _enum_text(tx.action).lower().startswith("buy")
+                                       else -tx.quantity for tx in before), Decimal(0))
+                        history_adjusted |= balance != 0 or any(tx.executed_at == stamp for tx in before)
+                if history_adjusted:
+                    invalid_orders.add(symbol)
+                    continue
+                if (has_opening and symbol not in prior_incomplete
+                        and (symbol not in unowned_activity or unowned_activity[symbol] > last_sale)):
+                    fills = []
+                    for tx in history:
+                        if tx.executed_at <= last_sale:
+                            qty, price = _transaction_fill(tx)
+                            side = "buy" if _enum_text(tx.action).lower().startswith("buy") else "sell"
+                            fills.append(GrossFill(symbol, 0, tx.executed_at, side, qty, price, str(tx.id), True, False))
+                    personal_quantity = sum((f.quantity if f.side == "buy" else -f.quantity for f in fills), Decimal(0))
+                    amount = symbol_gross(fills, personal_quantity, midnight, {})
+                if amount is None:
+                    # Only a link between this trader's own effective executions can settle an ambiguous allocation.
+                    buys = {tx.id: tx for tx in history if _enum_text(tx.action).lower().startswith("buy")}
+                    consumed = {}
+                    amount = Decimal(0)
+                    for sale in sorted(history, key=lambda tx: (tx.executed_at, tx.id)):
+                        if _enum_text(sale.action).lower().startswith("sell"):
+                            verified = set()
+                            if symbol not in prior_incomplete and _order_confirms_execution(orders.get(sale.order_id), sale):
+                                for lot in getattr(sale, "lots", None) or ():
+                                    buy = buys.get(lot.transaction_id)
+                                    if (buy is not None and getattr(lot, "executed_at", None) == buy.executed_at
+                                            and _order_confirms_execution(orders.get(buy.order_id), buy)):
+                                        verified.add(str(lot.id))
+                            profit = _realized_sell_gross(sale, buys, consumed, frozenset(verified))
+                            if profit is None:
+                                amount = None
+                                break
+                            if sale.executed_at >= midnight:
+                                amount += profit
+            by_symbol[symbol] = str(amount) if amount is not None else None
+        for symbol, observed in self._gross_observed_sales.items():
+            if symbol not in visible:
+                observed.difference_update(resolved_ids)
+                if observed:
+                    visible.add(symbol)
+                    invalid_orders.add(symbol)
+        for symbol in ambiguous | invalid_orders:
+            if symbol in visible:
+                by_symbol[symbol] = None
+            else:
+                scope_complete = False
+        statuses = {symbol: "conflict" for symbol, amount in by_symbol.items() if amount is None}
+        return {"by_symbol": by_symbol, "scope_complete": scope_complete,
+                "complete": scope_complete and not statuses, "by_symbol_status": statuses}
+
     async def get_orders(self, mode: str = "live") -> list[dict]:
         """查询订单列表"""
         s, a = await self._get_fresh()
@@ -1149,6 +2647,11 @@ class TastytradeBroker(BaseBrokerAPI):
             raw = await a.get_order_history(s)
         else:
             raw = await a.get_live_orders(s)
+        if s is self._session and a is self._account and self._connected:
+            day = datetime.datetime.now(ZoneInfo("America/New_York")).date()
+            for order in raw:
+                if getattr(order, 'account_number', None) == getattr(a, 'account_number', None):
+                    self._watch_gross_order(order, day)
         return [self.serialize_order(o) for o in raw]
 
     async def subscribe_quotes(self, symbols: list[str]) -> None:

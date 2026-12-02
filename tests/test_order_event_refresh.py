@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timezone
+import json
 import threading
 import time
 import unittest
@@ -15,9 +17,26 @@ from Client.ui_qt.order_refresh_coordinator import OrderRefreshCoordinator
 from Trader_Server.api import interactive_brokers as ib_module
 from Trader_Server.api.interactive_brokers import IBBroker
 from Trader_Server.api.tastytrade import TastytradeBroker
+from Trader_Server.services import config_sync
 
 
 class OrderCacheTests(unittest.TestCase):
+    def test_verified_legacy_order_evidence_is_account_scoped_and_conflicts_fail_closed(self):
+        from Trader_Server.api.order_owner import legacy_order_owner
+
+        mapping = {"IB:U1": {"orders": {"81": 7, "82": 9}, "exclusive_from_inception": {
+            "trader_id": 7, "through": "2026-11-30T23:59:59+00:00",
+        }}}
+        prior = datetime(2026, 11, 25, tzinfo=timezone.utc)
+        after = datetime(2026, 12, 3, tzinfo=timezone.utc)
+        with patch.dict("os.environ", {"TS_LEGACY_ORDER_OWNERS": json.dumps(mapping)}):
+            self.assertEqual(legacy_order_owner("IB", "U1", 81, after), 7)
+            self.assertIsNone(legacy_order_owner("IB", "U1", 82, prior))
+            self.assertEqual(legacy_order_owner("IB", "U1", 83, after, placed_at=prior), 7)
+            self.assertIsNone(legacy_order_owner("IB", "U1", 83, after))
+            self.assertIsNone(legacy_order_owner("IB", "U2", 81, after))
+            self.assertIsNone(legacy_order_owner("TT", "U1", 81, after))
+
     def test_all_order_queries_share_cache_until_forced(self):
         session = TradingSession(SimpleNamespace())
         response = {
@@ -483,7 +502,88 @@ class ClientOrderEventTests(unittest.TestCase):
         )
 
 
+class BrokerProfitEventTests(unittest.IsolatedAsyncioTestCase):
+    async def test_only_owner_receives_the_fill_other_trader_refreshes_account_activity(self):
+        from unittest.mock import AsyncMock
+        from Trader_Server.network import ws_server
+
+        first, second = object(), object()
+        connections = {first: {"trader_id": 7}, second: {"trader_id": 9}}
+        message = {"id": "fill-1", "timestamp": 1, "type": "ORDER_STATUS_UPDATE",
+                   "payload": {"event_id": "fill-1", "order_id": "53", "symbol": "XYZ", "filled_qty": 100}}
+        send = AsyncMock(return_value=True)
+        with patch.object(ws_server, "_connections", connections), patch.object(ws_server, "_send_text_locked", send):
+            await ws_server.broadcast_message(message, profit_owner=7)
+        delivered = {ws: json.loads(data) for (ws, data), _ in send.call_args_list}
+        self.assertEqual(delivered[first], message)
+        self.assertEqual(delivered[second]["type"], "POSITION_INVALIDATED")
+        self.assertEqual(delivered[second]["payload"], {"event_id": "fill-1", "reason": "account_update"})
+
+
 class OrderRefreshCoordinatorTests(unittest.TestCase):
+    def test_undated_ib_order_push_refreshes_without_invalidating_profit(self):
+        session = SimpleNamespace(
+            invalidate_order_cache=Mock(),
+            has_broker_capability=lambda capability: capability == "realized_gross",
+        )
+        coordinator = OrderRefreshCoordinator(
+            session_provider=lambda: session,
+            generation_provider=lambda: 1,
+            background_runner=Mock(),
+        )
+        coordinator._event_timer = SimpleNamespace(start=Mock(), stop=Mock())
+        invalidated = []
+        coordinator.realized_gross_invalidated.connect(invalidated.append)
+        with patch.object(config_sync, "_schedule_broker_push") as push:
+            config_sync._on_order_event_from_broker({
+                "order_id": "19", "symbol": "XYZ", "status": "Cancelled", "filled_qty": 40,
+                "action": "Sell to Close", "gross_refresh_only": True,
+            })
+        payload = push.call_args.args[0]["payload"]
+        self.assertTrue(coordinator.handle_order_status_event(payload))
+        self.assertEqual(invalidated, [])
+        self.assertEqual(payload["filled_qty"], 40)
+        self.assertEqual(coordinator._event_flags, {"orders": True, "positions": True, "force_positions": True})
+        self.assertTrue(coordinator.handle_position_event({"reason": "execution", "gross_symbols": ["XYZ"]}))
+        self.assertEqual(invalidated, [{"XYZ"}])
+
+    def test_position_push_passes_profit_invalidations_and_masks_only_changed_symbols(self):
+        results = []
+        invalidated = []
+        jobs = []
+        session = SimpleNamespace(
+            has_broker_capability=lambda name: name == "realized_gross",
+            query_realized_gross=lambda: {
+                "by_symbol": {"AVX": Decimal("10"), "XYZ": Decimal("0"), "OTHER": Decimal("20")},
+                "scope_complete": True,
+                "complete": True,
+                "total": Decimal("30"),
+            },
+        )
+        coordinator = OrderRefreshCoordinator(
+            session_provider=lambda: session,
+            generation_provider=lambda: 1,
+            background_runner=jobs.append,
+        )
+        coordinator._event_timer = SimpleNamespace(start=Mock(), stop=Mock())
+        coordinator.realized_gross_invalidated.connect(invalidated.append)
+        coordinator.realized_gross_ready.connect(results.append)
+        coordinator._refresh_realized_gross(session)
+
+        with patch.object(config_sync, "_schedule_broker_push") as push:
+            config_sync._on_position_event_from_broker({
+                "reason": "execution", "gross_symbols": ["AVX", "XYZ"], "commission": "1.10",
+            })
+        payload = push.call_args.args[0]["payload"]
+        self.assertNotIn("commission", payload)
+        self.assertTrue(coordinator.handle_position_event(payload))
+        self.assertFalse(coordinator.handle_position_event(payload))
+        self.assertEqual(invalidated, [{"AVX", "XYZ"}])
+        jobs.pop()()
+
+        self.assertEqual(results[0]["by_symbol"], {"AVX": None, "XYZ": None, "OTHER": Decimal("20")})
+        self.assertIsNone(results[0]["total"])
+
     def test_manual_refresh_burst_coalesces_to_one_follow_up(self):
         jobs = []
         session = SimpleNamespace(
